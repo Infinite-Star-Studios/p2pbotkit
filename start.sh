@@ -607,6 +607,7 @@ market_setup() {
   say "Wrote $MARKET_CONFIG, the market bot's config. It lists nothing yet, so the bot lists and takes nothing until you add your offers:"
   say '  "offers" are sell offers and "bids" buy offers: amounts in whole tokens and prices in USDC per whole token, as text, such as'
   say '  "offers": [{ "symbol": "TAZ", "total": "500", "min": "20", "max": "100", "price": "<your price>" }]'
+  say '  A SOUL offer can track the price of SOUL on outside sources instead: "track": { "source": "average", "marginPct": 4, "limitPrice": "<your lowest price>" } in place of "price".'
   say "  Each trade is at least 1 USDC. examples/README.md (\"The config\") explains every key, and a dry run shows the open offers and the reference price."
   say "  Do not copy the prices of the devnet examples: they are devnet's own, and on mainnet a price is a real trade at that price."
 }
@@ -797,7 +798,7 @@ mainnet_confirm() { # <config> <the market bot's options>
   if [ -n "$work$unread" ]; then
     say "That is what the market bot does on mainnet, with real funds: it lists and takes nothing new, and finishes what its saved state holds (open offers, requests to the board with no recorded answer, unfinished trades)."
   else
-    say "That is what the market bot lists and takes on mainnet, with real funds, at the prices in $confirm_cfg."
+    say "That is what the market bot lists and takes on mainnet, with real funds, on the terms in $confirm_cfg (an entry that tracks SOUL's price is listed at that price and its margin as the price moves, never past its limitPrice)."
   fi
   printf '%s' 'Start it now? Type yes to start, anything else to stop here: '
   answer=''

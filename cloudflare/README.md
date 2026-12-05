@@ -23,7 +23,7 @@ Workers Paid plan: $5 a month.
 | A terminal: Ctrl-C, `--dry-run`, the mainnet "yes" | An HTTP control API behind a token: `dry-run`, `start` (on mainnet with `{"mainnet": true}`, your yes), `stop` (one Ctrl-C), `halt` (two). |
 | `market.mainnet.json` | `bots.json`, a file on your machine only: `npm run deploy` uploads it as the Worker's `BOTS_CONFIG` secret. No call to the control API can change what a bot trades, and your prices and limits never enter the repository. |
 | Long-polls for heartbeats and trades | Plain polls every 5 s. A Worker holds at most six requests waiting for their answers at once, and a held long-poll would make a chain read wait behind it. |
-| Your own IP address | Cloudflare's addresses, shared with other customers: give each bot an API key, so the board counts its limits and its record by the key, not by an address it shares. |
+| Your own IP address | Cloudflare's addresses, shared with other customers: give each bot an API key, so the board counts its limits and its record by the key, not by an address it shares. The price sources of an entry that tracks SOUL's price count their keyless limits by that shared address too: give the Worker their keys where they take one (step 3 of "Set it up"). |
 
 ## What it costs
 
@@ -35,7 +35,11 @@ Workers Paid plan: $5 a month.
   (an alarm per session, the 10-minute cron, your calls) are about 12,000
   a month, of the million included; its storage is a few megabytes, and
   moving its alarm on every 10 s is about 260,000 rows written a month, of
-  the 50 million included.
+  the 50 million included. Entries that track SOUL's price add a few
+  writes a minute (the price feed, and what each price step leaves for
+  `status`): about 250,000 rows a month for a bot with a tracked sell and a
+  tracked bid. Their reads of the price sources are subrequests, which
+  Cloudflare does not bill.
 - So the bots cost the plan's $5, as long as the account's other Durable
   Objects leave room in what the plan includes (past it, $12.50 per
   million GB-s, and $0.15 per million requests).
@@ -87,6 +91,22 @@ All commands run in this folder (`cloudflare/`).
    "The config", explains every field). The template lists the market bot
    on mainnet with no offers: add yours, at your own prices.
 
+   An offer or a bid of SOUL can instead follow SOUL's price outside the
+   board: `"track"` in place of `"price"`. Its `source` names where the bot
+   reads the price (`coinpaprika`, `coinmarketcap`, `coingecko`, `kucoin`,
+   `gate`, a list of two to five of them, or `"average"` for all five); a
+   sell lists `marginPct` percent over that price and a bid that much under
+   it, never under a sell's `limitPrice` and never over a bid's; and the bot
+   reprices it in place as the price moves (`../examples/README.md`,
+   "Offers that track SOUL's price", has the rules). For example:
+
+   ```json
+   "offers": [{ "symbol": "SOUL", "total": "200000", "min": "1000", "max": "50000",
+                "track": { "source": "average", "marginPct": 4, "limitPrice": "0.0025" } }],
+   "bids": [{ "symbol": "SOUL", "total": "200000", "min": "1000", "max": "50000",
+              "track": { "source": ["kucoin", "gate", "coingecko"], "marginPct": 3, "limitPrice": "0.0032" } }]
+   ```
+
    - **Never commit `bots.json`** (`.gitignore` leaves it out): it holds
      your prices and your limits, which the board never shows, and the
      address of your Base RPC.
@@ -102,6 +122,11 @@ All commands run in this folder (`cloudflare/`).
    ```sh
    npm run check-config
    ```
+
+   It says each bot's offers in words (one that tracks SOUL's price with
+   its sources, its margin and its `limitPrice`; a bid also with the lowest
+   price it lists at, where its smallest trade is still worth the least one
+   trade may be, 1 USDC) and the secrets each bot needs.
 
 2. **Deploy.** `npm run deploy` checks `bots.json` again, then deploys the
    Worker with it as the `BOTS_CONFIG` secret, in one version, and prints
@@ -146,6 +171,63 @@ All commands run in this folder (`cloudflare/`).
    (umask 077; openssl rand -hex 32 > market-store.key) && npx wrangler secret put MARKET_STORE_KEY < market-store.key
    ```
 
+   Optionally, when an entry tracks SOUL's price on `coinmarketcap` or
+   `coingecko` (`"average"` reads both), a key for each, once for the whole
+   Worker: every bot reads the price sources through the object's one price
+   feed, so one key serves them all, and its quota is counted once.
+   `npm run check-config` names the ones your bots' sources take.
+
+   ```sh
+   npx wrangler secret put COINMARKETCAP_KEY
+   ```
+
+   ```sh
+   npx wrangler secret put COINGECKO_KEY
+   ```
+
+   Both are free: a CoinMarketCap API key on its Basic plan
+   (https://coinmarketcap.com/api/, 15,000 credits a month), and a CoinGecko
+   Demo key (https://www.coingecko.com/en/api, 10,000 calls a month; it asks
+   you to credit CoinGecko where you show its data). Without its key, each
+   of the two is read keyless from Cloudflare's addresses, which every
+   Worker shares, and often refuses ("Good to know"). KuCoin, Gate and
+   CoinPaprika take no key here. No start waits for these keys: they are
+   no bot's own secrets, and `status` says whether each is set, never its
+   value.
+
+   Setting a key deploys the Worker anew, and the new instance tries it at
+   its next look (a dry run, or a session) when its source's last read was
+   made without a key, or was refused: that source is read then, with the
+   key, even if it waits after failures. A source whose last read was made
+   with a key, and was not refused, keeps its pace or its wait (an hour at
+   most): a key put in place of one that was rate limited (its quota used
+   up) is first sent once that wait is over. Deleting a key
+   (`npx wrangler secret delete COINGECKO_KEY`) deploys the Worker anew
+   too: when its source's last read sent the key, the new instance reads
+   that source at its next look, once, without a key, rather than wait out
+   what the key's failures set. A source whose last read was made without
+   a key, and failed, keeps its wait at a new instance without one.
+
+   The dry run and `status` say, of each of these two sources, whether a
+   key is set now and whether its last read sent one:
+
+   - `(with its key)`: a key is set, and the last read sent one;
+   - `(key set, not yet read with it)`: a key is set, and the last read
+     sent none (a key set since; or one the bot never sends, with a space
+     or a character other than printable ASCII in it, or longer than 512
+     characters: check it);
+   - `(no key; its last read sent one)`: no key is set, and the last read
+     sent one (a key deleted since, until the next look reads the source
+     without it);
+   - `(no key)`: no key is set, and the last read sent none.
+
+   Whether the last read sent a key is one fact, whichever key it was: the
+   object keeps nothing that comes from a key, so it cannot tell two keys
+   apart. After a key is put in place of another, `(with its key)` names
+   the old key's read until the new key is first sent: at the next look
+   when the old key was refused, else at the source's next read (an hour
+   at most after a 429).
+
 4. **Mainnet's second switch.** A mainnet bot starts only with
    `"KIT_ALLOW_MAINNET": "1"` in the `vars` of `wrangler.jsonc`, deployed
    (`npm run deploy`), and with its start's own yes (step 6), as
@@ -157,6 +239,29 @@ All commands run in this folder (`cloudflare/`).
    ```sh
    curl -s -X POST -H "Authorization: Bearer $(cat control-token)" "https://p2p-bots.<your subdomain>.workers.dev/bots/market/dry-run?text"
    ```
+
+   With an entry that tracks SOUL's price, it also looks at each of the
+   entry's sources through the object's one price feed (GETs only). A
+   source that is due (not read within its pace, by a session or a dry
+   run, and not waiting after failures) is read now, from the Worker
+   itself, and shown as read: its price, or why it gave none and what to
+   do (set its key, check it, or leave it out of `track.source`). Any
+   other is shown as the feed keeps it: `not read now`, when its next read
+   is due, and its last price with its time, or its failure and since
+   when. A look has 20 s for all its reads: when slow sources, or other
+   bots' looks at the one feed, use them up, a source that was due says
+   `not read now (due, but this look had no time left for it)`. A kept
+   429 or refusal of a source that takes a key ends with what comes next
+   when its key changed since: `its next read is made without a key`
+   (its key deleted), or `its next read is made with its key` (a key set
+   since a read made without one; a key the bot cannot send gives
+   `check its key` instead). Then each entry's price now, how far its
+   `limitPrice` is from SOUL's price, and what a start would list or
+   reprice. This is where you see which sources answer Cloudflare's
+   addresses: to see whether a source shown as `not read now` answers now,
+   run the dry run again once its next read is due. What it reads is kept:
+   the first session after the start reads no source again before its
+   time.
 
 6. **Start it.** The preflight runs again, and a failed item stops the
    start, as on a machine. On mainnet, the body `{"mainnet": true}` is your
@@ -178,7 +283,7 @@ lines rather than JSON. Replace `<url>` with the Worker's address.
 
 | Call | What it does |
 |---|---|
-| `GET <url>/status` | Every bot: stopped, running or stopping; its addresses, open offers, the last and the next look at its balances (with `sizeFromBalances`), running trades, last failure and latest lines. |
+| `GET <url>/status` | Every bot: stopped, running or stopping; its addresses, open offers, the last and the next look at its balances (with `sizeFromBalances`), its prices (with an entry that tracks SOUL's price: each source's last price and its time, whether its key is set and whether its last read sent it, a failure and since when, and its next read, never before now; then each such entry's price now, the offer it is listed as and at what price, or why it has no price, and after a stop no price and no offer), running trades, last failure and latest lines. |
 | `GET <url>/bots/market/logs?n=200` | The bot's latest lines (the ones since the object last started; Cloudflare's logs keep them all). |
 | `POST <url>/bots/market/dry-run` | What it would list and take now; sends nothing. A stopped bot only (it opens the bot's store). |
 | `POST <url>/bots/market/start` | The preflight, then it runs. Mainnet: the body `{"mainnet": true}`. |
@@ -200,7 +305,14 @@ address.
   restarts the object; the running session is cut off, and the next one
   starts within half a minute, with the new config, which keeps listed what
   it lists and cancels what it no longer lists, as a restart does on a
-  machine.
+  machine. To add an entry that tracks SOUL's price, or to change one's
+  `source`, `marginPct` or `limitPrice`, stop the bot first, then deploy,
+  look at its dry run, and start it again: a dry run is for a stopped bot,
+  and a deploy alone puts such a change live at the next session, with no
+  dry run before it. Stop it first too to give its last entry that tracks
+  SOUL's price a fixed price: with no such entry left, the kit's own rule
+  accepts a take on an offer the bot repriced at any price that offer had,
+  and a stop cancels every offer.
 - **A new kit version:** `git pull` in the kit's folder, `npm ci
   --ignore-scripts` in both folders, then `npm run deploy` here. The deploy
   is the whole upgrade: the next session runs the new version, with no new
@@ -225,6 +337,60 @@ address.
   listed under a new number. Before you set the option back to `false`,
   put each `total` back to an amount the bot holds: without the option
   every offer is listed at its `total` as written.
+- **Offers that track SOUL's price** (`track`, in step 1): each session
+  prices them on its first turn, once run() has started, then every minute.
+  The object has one price feed for all its bots: it reads each source at
+  the source's own pace (KuCoin and Gate every minute, the others every
+  five), however many bots track it, and keeps what it reads in the object's
+  storage, so a new session, or the object after a cut, carries on from it
+  and reads nothing before its time. An offer whose price now is 0.5% or
+  more from its price on the board is repriced in place, under the same
+  number; while the board's list cannot be read, or does not show the offer,
+  the bot compares with the price it last set. A reprice that failed is
+  sent again within its session only: while the list cannot be read, or
+  does not show the offer, a later step of the same session reprices it to
+  its price now. Each session is a run of its own and does not know of a
+  failure in the one before: it compares with the price the bot last set
+  (the failed reprice's) until the board's list shows the offer again,
+  then with the board's price, as always. An offer whose entry has no
+  price now is cancelled, and listed again, under a new number, once its
+  price is back: its sources stale or refusing, more than 5% apart
+  (several fresh sources must all be within 5% of each other), after a
+  swing of more than 10% within the hour, or at a price that would meet
+  the bot's own other side of SOUL (a bid at or over one of its sells, a
+  sell at or under one of its bids; an entry that follows the reference
+  price is left out: the bot does not know its price).
+
+  The bot matches its open offers to its entries by their terms, and judges
+  a take on a tracked offer by the entry that has it. Within a session each
+  entry keeps the offer it had, and a take on an offer that the board has
+  closed, fully taken, while the take waits is judged by the entry that
+  listed it. A new session does not know which entry listed an offer: it
+  gives each entry the open offer nearest its price now, and judges a take
+  on an offer closed before it by the entry with its terms whose price now
+  is nearest the offer's price. So in a ladder of entries with the same
+  terms, once SOUL has moved more than about half the gap between two of
+  their prices, a take that waited across a session's start is judged by
+  the neighbouring entry, not the one that listed its offer: it is then
+  accepted at most 0.5% worse than that entry's price now, a price the
+  config itself lists those terms at. A take is accepted only near its
+  entry's price now and within its `limitPrice`; when the entry reads an
+  exchange, only once that exchange has been read after the take came (the
+  bot reads it within seconds). In a bot with an entry that tracks a price,
+  an offer the bot repriced is never taken for the offer of an entry with a
+  fixed price, even once its price is that entry's; a take on a fixed
+  entry's offer is accepted at that price only, one on a following entry's
+  offer keeps the kit's rule, and any offer that no entry of its config
+  lists as it is listed now (its entry changed by a deploy, say) is
+  cancelled as each session starts, before run(), and the takes on it are
+  held. A config without such an entry keeps the kit's own rule, as before.
+  `status` shows each source's last price, whether its key is set and
+  whether its last read sent it, a failure and since when, and its next
+  read; then each entry's price now and the offer it is listed as (after a
+  stop: no price, and no offer). The lines of every bot that reads a source
+  say when it starts to fail (once, not at every session, and again at most
+  once an hour while it stays so) and when it is read again, whichever
+  bot's session or dry run made the read.
 - **A failed session** (an RPC that does not answer, a secret not set yet)
   is tried again after 1 minute, then after 2, 4 and 8, and every
   15 minutes after that, until one runs. `status` shows the failure. Fix
@@ -262,7 +428,46 @@ address.
   deploys a few minutes apart are each followed within 30 s.
 - **The lines** are redacted as on a machine: never a key, a control token
   or a swap secret. The Worker's logs (Workers Logs) keep them for a few
-  days.
+  days. The price keys travel only in their own headers, to their own
+  source: never in an address, a line, a reply or the object's storage.
+- **The price sources from Cloudflare** (entries that track SOUL's price).
+  Their keyless limits count by address, and every Worker reaches them
+  from the same few Cloudflare addresses: expect keyless CoinMarketCap and
+  CoinGecko to answer 429 (rate limited) often, and set their keys
+  (step 3), or leave them out of `track.source`. KuCoin's and Gate's limits
+  per address are generous; CoinPaprika's month of keyless calls is counted
+  for that shared address too. A source that fails is read again only
+  after a wait that doubles with each failure in a row, up to an hour, and
+  is at least as long as the source asks for (within that hour), so a
+  refusal costs few reads. A read forced for a take (an exchange read
+  again within seconds of its last read) that fails leaves that wait as it
+  was, unless the source answers 429 or refuses the bot: that counts as at
+  any read, and never shortens the wait. A source that answers with no
+  price it can use (a book too thin, an aggregator price too old) is read
+  again at its pace. None of the five has yet been checked from a deployed
+  Worker: look at a dry run before you start (it reads each source that is
+  due from the Worker, and shows the others as the feed keeps them), and
+  at `status` while the bot runs.
+- **Reads a month**, for the whole fleet (one read serves every bot), at
+  each source's pace, against its free plan:
+
+  | Source | Read every | Reads a month | Free plan |
+  |---|---|---|---|
+  | `coinpaprika` | 300 s | 8,928 | 20,000 calls a month per address, no key: Cloudflare's address is shared |
+  | `coinmarketcap` | 300 s | 8,928 | with a Basic key, 15,000 credits a month; keyless, about one a minute per address, shared |
+  | `coingecko` | 300 s | 8,928 | with a Demo key, 10,000 calls a month; keyless, about five a minute per address, shared |
+  | `kucoin` | 60 s | 44,640 | no monthly quota and no key: about 1,000 reads per 30 s per address |
+  | `gate` | 60 s | 44,640 | no monthly quota and no key: 200 reads per 10 s per address |
+
+  A source read every 300 s is read 12 times an hour, 8,928 times in a
+  31-day month: most of a CoinGecko Demo key's 10,000, so give one key to
+  one Worker only. A dry run reads each source at most once more (one that
+  is due), and a read that fails counts too.
+- **The sources' terms:** CoinPaprika's free plan is for personal use;
+  CoinMarketCap calls its keyless API not for production; CoinGecko's
+  keyless API is not for scheduled polling, and its Demo plan asks you to
+  credit CoinGecko where you show its data. KuCoin and Gate quote SOUL in
+  USDT, which the bot treats as equal to USD (and to USDC).
 - **Prune** (`../examples/prune.ts`) works on a data folder on a machine,
   not on this store; the swap secrets here stay in the object's storage.
 
@@ -280,24 +485,42 @@ npm test
 npm run test:workerd
 ```
 
-`npm test` runs the fleet, the control API and the redirect rule on Node
-with fakes. `npm run test:workerd` runs the fleet on a real Durable Object
-in workerd (`wrangler dev`, local only, about a minute): a start, sessions
-that follow one another, a reset in the middle of a session (the next
-instance takes the store's lock over and lists nothing twice), a stop and a
-halt. The kit's own tests (`npm test` in the kit's folder) cover the SQLite
-store and `createHostedKit`, including a hosted bot that trades a whole
-swap across a restart of its host.
+`npm test` runs the fleet, the control API, `npm run check-config` and the
+redirect rule on Node with fakes. Its offers that track SOUL's price read a
+fake fetch that answers the five sources at their exact addresses and
+refuses any other (no test reaches the network): an entry listed at its
+price now, a take held until its exchange is read again, a reprice in
+place, a pull once the price is stale; the one feed shared by two bots
+(each source read once per its pace), kept across sessions and a cut; a
+refusing source said once across three sessions, and to every bot that
+reads it, whichever bot's session or dry run read it; the price keys in
+their headers alone; a key set after a refusal, or while its source read
+well without one, tried at once, and a source rate limited with its key
+waiting at a new instance; a key deleted after it was refused or rate
+limited, its source read at once without one, and a source that failed
+without a key waiting at a new instance without one; and status in JSON
+and in lines (a source's key in the dry run's four words), its next reads
+never before now, and its entries after a clean stop.
+`npm run test:workerd` runs the fleet on a real Durable Object in workerd
+(`wrangler dev`, local only, about a minute): a start, sessions that
+follow one another, a reset in the middle of a session (the next instance
+takes the store's lock over and lists nothing twice), a stop and a halt,
+and a bot whose offer tracks SOUL's price on KuCoin and Gate (their
+answers served inside the test Worker, which counts the reads: none again
+within a source's minute). The kit's own tests (`npm test` in the kit's
+folder) cover the SQLite store and `createHostedKit`, including a hosted
+bot that trades a whole swap across a restart of its host, and the
+runner's offers that track SOUL's price.
 
 ## Files
 
 | File | What it holds |
 |---|---|
 | `bots.example.json` | The template of your `bots.json` (your bots and their configs; never committed): `npm run deploy` uploads that as the `BOTS_CONFIG` secret. |
-| `wrangler.jsonc` | The Worker: its object, its cron, its CPU limit, `KIT_ALLOW_MAINNET`, and the secrets it reads. |
+| `wrangler.jsonc` | The Worker: its object, its cron, its CPU limit, `KIT_ALLOW_MAINNET`, and the secrets it reads (with the two optional price keys). |
 | `src/worker.ts` | The Worker and its Durable Object (`BotFleet`). |
-| `src/fleet.ts` | The sessions, the bots' states, the control calls. |
+| `src/fleet.ts` | The sessions, the bots' states, the control calls, and the fleet's one feed of SOUL's price (read by `../examples/soul-price.ts`). |
 | `src/http.ts` | The control API and its token. |
-| `src/fetch.ts` | The fetch of every request: never follows a redirect (the runtime has no redirect "error"). |
+| `src/fetch.ts` | The fetch of every request, the price sources' included: never follows a redirect (the runtime has no redirect "error"). |
 | `scripts/check-config.ts`, `scripts/deploy.ts` | `npm run check-config`; `npm run deploy` (the Worker, with `bots.json` as its `BOTS_CONFIG` secret). |
 | `test/` | The tests above; `test/workerd/` is a test Worker, never deployed. |

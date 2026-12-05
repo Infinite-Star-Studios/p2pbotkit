@@ -54,12 +54,17 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  createKit, SafetyError, BoardError, P2P_CONFIG, MAX_TAKES, networkProblem, tokenOf, tokenToRaw, usdcToRaw, fromRaw, redact,
+  createKit, SafetyError, BoardError, SAFETY, P2P_CONFIG, MAX_TAKES, networkProblem, tokenOf, tokenToRaw, usdcToRaw, fromRaw, redact,
   type Kit, type KitOptions, type KitInternals, type Policy, type OfferInput, type LocalOffer, type LocalTrade, type Offer, type Reference,
-  type PreflightReport, type Network, type Side
+  type PreflightReport, type Network, type Side, type Trade
 } from '../src/index.js';
 import { checkToken, offerCheck, sellerNeeds } from '../src/checks.js';
-import { secretShapedArg } from '../src/keys.js';
+import { secretShapedArg, readSecretFile } from '../src/keys.js';
+import {
+  PriceReader, referenceOf, entryPrice, parseTrack, trackWords, isNoPrice, sourceWords, marginText,
+  TRACK_SOURCES, EXCHANGES, KEYED_SOURCES, FAIL_WORDS, FORCE_GAP_MS, USD_DECIMALS,
+  type TrackSettings, type TrackSource, type PriceKeys, type Reference as PriceReference, type NoPrice, type FailKind
+} from './soul-price.js';
 import { phaRpc, balanceOf, type PhaRpc, type PhaBalances } from '../src/pha.js';
 import { baseClient, type BaseClient } from '../src/base.js';
 import { DEFAULT_API, USDC_DECIMALS, INSTANT_NETWORKS, SOUL_RESERVE, PHA_LOCK_KCAL, instantTiming, phaPinned, baseDeployed } from '../src/pins.js';
@@ -85,6 +90,17 @@ export interface TakeOrder {
   maxLegs?: number;
 }
 
+/**
+ * An offer of the config as the runner keeps it: the kit's OfferInput, or one
+ * that tracks SOUL's price from outside the board (`track`, soul-price.ts)
+ * instead of a `price` or a `follow`. The runner gives such an entry its
+ * price now before it lists it, and leaves `track` out of what it posts.
+ */
+export type BotOffer = OfferInput & { track?: TrackSettings };
+
+/** The 0600 files of the price sources' keys, by source (a CoinMarketCap key, a CoinGecko Demo key). */
+export interface PriceKeyFiles { coinmarketcap?: string; coingecko?: string }
+
 /** A bot config, checked and with its defaults filled in. Paths are as written (relative to the working directory). */
 export interface BotConfig {
   network: Network;
@@ -95,7 +111,7 @@ export interface BotConfig {
   phaRpc: string | null;
   baseRpc: string | null;
   /** The offers the bot keeps listed: the config's `offers` (side sell) then its `bids` (side buy). */
-  offers: OfferInput[];
+  offers: BotOffer[];
   take: TakeOrder[];
   acceptOnTheirOwn: boolean;
   /** null: the kit's default (15 s). */
@@ -110,11 +126,13 @@ export interface BotConfig {
   sizeEveryS: number | null;
   /** What the sizing holds back from the offers, by symbol (a token of the kit, or "USDC" for the buy offers): whole units, decimal text. */
   holdBack: Record<string, string>;
+  /** The key files of the price sources that take a key (`track`); absent when the config names none. A host keeps such keys itself. */
+  priceKeyFiles?: PriceKeyFiles;
 }
 
 const CONFIG_KEYS = ['network', 'api', 'apiKeyFile', 'keys', 'dataDir', 'phaRpc', 'baseRpc', 'offers', 'bids', 'take',
-  'acceptOnTheirOwn', 'acceptAfterS', 'claimWatchS', 'claimMode', 'usePermit', 'sizeFromBalances', 'sizeEveryS', 'holdBack'] as const;
-const OFFER_KEYS = ['symbol', 'total', 'min', 'max', 'price', 'follow', 'mode'] as const;
+  'acceptOnTheirOwn', 'acceptAfterS', 'claimWatchS', 'claimMode', 'usePermit', 'sizeFromBalances', 'sizeEveryS', 'holdBack', 'priceKeyFiles'] as const;
+const OFFER_KEYS = ['symbol', 'total', 'min', 'max', 'price', 'follow', 'track', 'mode'] as const;
 const FOLLOW_KEYS = ['offsetBps', 'limitPrice', 'dailyMax'] as const;
 const TAKE_KEYS = ['symbol', 'amount', 'minPrice', 'maxPrice', 'everyS', 'maxLegs'] as const;
 /** The shortest pause between two recurring orders: each one reads the book and may take, so seconds apart is plenty. */
@@ -170,7 +188,7 @@ function symbolOf(o: Record<string, unknown>, where: string): string {
   return s as string;
 }
 
-function parseOffer(v: unknown, side: Side, where: string, network: Network): OfferInput {
+function parseOffer(v: unknown, side: Side, where: string, network: Network): BotOffer {
   if (!isObj(v)) throw configError(`${where} is an object such as {"symbol": "TAZ", "total": "30", "min": "1", "max": "5", "price": "1.08"}.`);
   onlyKeys(v, OFFER_KEYS, where);
   const symbol = symbolOf(v, where);
@@ -180,13 +198,20 @@ function parseOffer(v: unknown, side: Side, where: string, network: Network): Of
   }));
   const hasPrice = v.price !== undefined && v.price !== null;
   const hasFollow = v.follow !== undefined && v.follow !== null;
-  if (hasPrice === hasFollow) throw configError(`${where} has a "price" or a "follow", exactly one.`);
-  let out: OfferInput;
+  const hasTrack = v.track !== undefined && v.track !== null;
+  if (Number(hasPrice) + Number(hasFollow) + Number(hasTrack) !== 1) throw configError(`${where} has a "price", a "follow" or a "track", exactly one.`);
+  let out: BotOffer;
   let worst: bigint;
   if (hasPrice) {
     const price = text(v, 'price', where);
     worst = asConfigError(where, () => usdcToRaw(price, 'price'));
     out = { side, symbol, total, min, max, price };
+  } else if (hasTrack) {
+    // SOUL's price from outside the board (soul-price.ts), plus or minus the entry's margin, never past its limitPrice:
+    // the price the bot lists at is worked out at each price step.
+    const track = parseTrack(v.track, where, symbol, side);
+    worst = usdcToRaw(track.limitPrice, 'limitPrice');
+    out = { side, symbol, total, min, max, track };
   } else {
     const f = v.follow;
     if (!isObj(f)) throw configError(`${where}.follow is an object such as {"offsetBps": 200, "limitPrice": "1.90"}.`);
@@ -207,13 +232,39 @@ function parseOffer(v: unknown, side: Side, where: string, network: Network): Of
   if (mode !== undefined && mode !== null && mode !== 'standard' && mode !== 'instant') throw configError(`${where}.mode is "standard" or "instant".`);
   if (mode === 'instant') {
     if (side !== 'sell') throw configError(`${where}.mode "instant" is for offers to sell only (its buyer locks the USDC first); list this one as a standard bid.`);
+    if (hasTrack) throw configError(`${where}.mode "instant" is not for an offer that tracks a price: list it as a standard offer (leave "mode" out).`);
     if (!instantTiming(network)) throw configError(`${where}.mode "instant": this kit release offers instant trades on ${INSTANT_NETWORKS.join(' and ') || 'no network'} only, not on ${network}.`);
     out = { ...out, mode: 'instant' };
   }
-  // Check 7 against the kit's own table now, so a bad offer stops the bot before anything is sent (a following one at its limit price).
+  // Check 7 against the kit's own table now, so a bad offer stops the bot before anything is sent (a following one, and
+  // one that tracks a price, at its limit price).
   const p7 = offerCheck(network, { symbol, tazTotal: raw.total, tazMin: raw.min, tazMax: raw.max, price: worst });
   if (p7) throw configError(`${where}: ${p7.text}`);
+  // As the board bounds its own following offers: one take of an offer that tracks a price costs at most this much at
+  // its limit price.
+  const takeMax = FOLLOW_TAKE_USD_MAX[network];
+  if (hasTrack && usdcFor(raw.max, worst, symbol) > takeMax) {
+    throw configError(`${where}: at its limitPrice the largest trade costs over ${amountText(takeMax, USDC_DECIMALS)} USDC, the most one take of an offer that tracks a price may cost on ${network} (as for one that follows the reference price). Lower its max.`);
+  }
   return out;
+}
+
+/**
+ * The config's `priceKeyFiles`: the key file of each price source that takes
+ * a key, by source; null when it names no file (absent, null, {}, or every
+ * value null), so that the config then has no such key.
+ */
+function parsePriceKeyFiles(v: unknown): PriceKeyFiles | null {
+  if (v === undefined || v === null) return null;
+  const allowed = [...KEYED_SOURCES];
+  if (!isObj(v)) throw configError(`priceKeyFiles is an object such as {"coinmarketcap": "./keys/coinmarketcap-key.txt", "coingecko": "./keys/coingecko-key.txt"}: the 0600 files of the price sources' keys (${allowed.join(', ')}).`);
+  onlyKeys(v, allowed, 'priceKeyFiles');
+  const out: PriceKeyFiles = {};
+  for (const s of allowed) {
+    const f = optText(v, s, 'priceKeyFiles');
+    if (f !== null) out[s as keyof PriceKeyFiles] = f;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 function parseTake(v: unknown, where: string): TakeOrder {
@@ -267,7 +318,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
   const keys = raw.keys;
   if (!isObj(keys)) throw configError('keys is an object: {"pha": "<Phantasma key file>", "base": "<Base key file>"}.');
   onlyKeys(keys, ['pha', 'base'], 'keys');
-  const list = (key: 'offers' | 'bids', side: Side): OfferInput[] => {
+  const list = (key: 'offers' | 'bids', side: Side): BotOffer[] => {
     const v = raw[key];
     if (v === undefined || v === null) return [];
     if (!Array.isArray(v)) throw configError(`${key} is a list of offers.`);
@@ -302,6 +353,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
     if (w.side !== 'sell' || !(t?.gas || t?.stake) || holdBack[w.symbol] !== undefined) continue;
     throw configError(`offers[${i}] sells ${w.symbol} with sizeFromBalances on: say in holdBack.${w.symbol} how much ${w.symbol} the bot holds back (${t.gas ? 'it pays the gas of every Phantasma transaction in KCAL' : 'a seller keeps SOUL free for the fees of Phantasma'}).`);
   }
+  const priceKeyFiles = parsePriceKeyFiles(raw.priceKeyFiles);
   return {
     network,
     api: optText(raw, 'api', 'The config') ?? DEFAULT_API,
@@ -319,20 +371,22 @@ export function parseBotConfig(raw: unknown): BotConfig {
     usePermit: bool('usePermit', true),
     sizeFromBalances,
     sizeEveryS: every ?? null,
-    holdBack
+    holdBack,
+    ...(priceKeyFiles ? { priceKeyFiles } : {})
   };
 }
 
 /**
  * A bot config for a host that keeps the keys, the state and the API key
  * itself (a Cloudflare Durable Object, cloudflare/): a config without
- * "keys", "dataDir" or "apiKeyFile", which name files on a machine. Its keys
- * are the host's secrets and its records live in the host's own store.
+ * "keys", "dataDir", "apiKeyFile" or "priceKeyFiles", which name files on a
+ * machine. Its keys are the host's secrets and its records live in the
+ * host's own store.
  */
-export type HostedBotConfig = Omit<BotConfig, 'keys' | 'dataDir' | 'apiKeyFile'>;
+export type HostedBotConfig = Omit<BotConfig, 'keys' | 'dataDir' | 'apiKeyFile' | 'priceKeyFiles'>;
 
 /** The keys a hosted config may not have: they name files, and a host keeps those things itself. */
-const HOST_KEPT = ['keys', 'dataDir', 'apiKeyFile'] as const;
+const HOST_KEPT = ['keys', 'dataDir', 'apiKeyFile', 'priceKeyFiles'] as const;
 
 /**
  * Check a hosted bot config (HostedBotConfig) as parseBotConfig checks a
@@ -348,8 +402,9 @@ export function parseHostedConfig(raw: unknown, o: { apiKey: boolean; apiKeyName
   }
   const rest = Object.fromEntries(Object.entries(raw).filter(([k]) => !(HOST_KEPT as readonly string[]).includes(k)));
   onlyKeys(rest, CONFIG_KEYS.filter((k) => !(HOST_KEPT as readonly string[]).includes(k)), 'The config');
-  // The rest is checked exactly as parseBotConfig checks it; the three host-kept fields are only placeholders here.
-  const { keys: _keys, dataDir: _dataDir, apiKeyFile: _apiKeyFile, ...cfg } = parseBotConfig({ ...rest, keys: { pha: '(host)', base: '(host)' }, dataDir: '(host)', apiKeyFile: '(host)' });
+  // The rest is checked exactly as parseBotConfig checks it; the three host-kept fields it needs are only placeholders
+  // here (priceKeyFiles is left out, as the host's own secrets stand for it).
+  const { keys: _keys, dataDir: _dataDir, apiKeyFile: _apiKeyFile, priceKeyFiles: _priceKeyFiles, ...cfg } = parseBotConfig({ ...rest, keys: { pha: '(host)', base: '(host)' }, dataDir: '(host)', apiKeyFile: '(host)' });
   const instantAt = cfg.offers.findIndex((w) => w.mode === 'instant');
   if (instantAt >= 0 && !o.apiKey) {
     throw configError(`offers[${instantAt}].mode "instant" needs an API key the owner flagged for instant offers${o.apiKeyName ? `: set ${o.apiKeyName}` : ''}.`);
@@ -415,13 +470,18 @@ export function kitOptions(cfg: BotConfig, o: { cwd: string; mainnet?: boolean; 
  * The Policy given to run(): the config's acceptAfterS and claimWatchS (the
  * kit's defaults when null), and the kit's own accept rule (accept when the
  * checks pass), except while the bot stops: a take then gets no answer and
- * the board cancels it after its accept time.
+ * the board cancels it after its accept time. `tracked` (the runner's accept
+ * guard, when an entry tracks a price) also has its say on every take whose
+ * checks pass: false holds the take, and the kit asks again a few seconds
+ * later.
  */
-export function botPolicy(cfg: Pick<HostedBotConfig, 'acceptAfterS' | 'claimWatchS'>, stopping: () => boolean = () => false): Policy {
+export function botPolicy(cfg: Pick<HostedBotConfig, 'acceptAfterS' | 'claimWatchS'>, stopping: () => boolean = () => false, tracked?: (t: Trade, offer: LocalOffer) => boolean | Promise<boolean>): Policy {
   return {
     ...(cfg.acceptAfterS !== null ? { acceptAfterS: cfg.acceptAfterS } : {}),
     ...(cfg.claimWatchS !== null ? { claimWatchS: cfg.claimWatchS } : {}),
-    accept: (_t, ctx) => !stopping() && ctx.checks.ok
+    accept: tracked
+      ? async (t, ctx) => !stopping() && ctx.checks.ok && (await tracked(t, ctx.offer)) === true && !stopping()
+      : (_t, ctx) => !stopping() && ctx.checks.ok
   };
 }
 
@@ -460,7 +520,7 @@ export function readOnlyTransports(network: Network, given: KitInternals | undef
 // ── The runner ───────────────────────────────────────────────────────────────
 
 /** What the runner uses of a Kit (createKit's Kit has all of it; tests pass a fake). */
-export type BotKit = Pick<Kit, 'network' | 'address' | 'preflight' | 'postOffer' | 'cancelOffer' | 'buyUpTo' | 'sellDownTo' | 'run' | 'close'> & {
+export type BotKit = Pick<Kit, 'network' | 'address' | 'preflight' | 'postOffer' | 'cancelOffer' | 'repriceOffer' | 'buyUpTo' | 'sellDownTo' | 'run' | 'close'> & {
   readonly board: Pick<Kit['board'], 'offers' | 'recent' | 'reference' | 'heartbeat'>;
   readonly store: Pick<Kit['store'], 'listOffers' | 'listTrades' | 'listPending'>;
   readonly pha: Pick<Kit['pha'], 'balances'>;
@@ -491,6 +551,12 @@ export interface RunBotOptions {
   /** The runner's clock and waits (default: internals.now/sleep, else real time). */
   now?: () => number;
   sleep?: SleepFn;
+  /**
+   * The fetch that reads SOUL's price from outside the board, for the
+   * entries that track it. Only mainOf passes one (the process's own fetch):
+   * without it no price is ever read, and such an entry is never listed.
+   */
+  priceFetch?: typeof fetch;
 }
 
 /** The runner's own loop wakes this often at most. */
@@ -518,6 +584,16 @@ const UNSETTLED = 'a listing this bot sent a moment ago got no answer here (its 
 const MAX_WAITS = 3;
 /** One Ctrl-C that a wrapper delivers twice within this long counts once. */
 const DOUBLE_SIGNAL_MS = 500;
+/** An offer that tracks a price is repriced once its price now is this many basis points or more from the price it is listed at (0.5%): each reprice is a write to the board and joins the offer's price history. */
+export const MOVE_BPS = 50;
+/** A take on an offer that tracks a price is accepted only at a price no worse for the bot than its price now by more than this many basis points (0.5%). */
+export const TAKE_SLIP_BPS = 50;
+/** An offer that tracks a price whose price history holds this many prices is cancelled and listed afresh, once no take waits on it: its history (the prices a take may be fixed at) starts again. */
+export const RELIST_AFTER = 500;
+/** The board's list of SOUL offers at a price step: asked once more at most, for a few seconds, and never for long, as the loop waits on it. */
+const BOOK_CALL = { retries: 1, maxRetryAfter: 10, timeoutMs: 8_000 } as const;
+/** A take seen by the accept guard is forgotten this long after it was first seen (the board cancels an unanswered take after two minutes). */
+const TAKE_SEEN_MS = 600_000;
 /** Preflight items that do not stop a start (the bot reports them; each step checks its own funds again). */
 const WARN_ONLY: ReadonlySet<string> = new Set(['phantasma balance', 'base balance', 'api key']);
 
@@ -541,10 +617,11 @@ export function explain(e: unknown): string {
 /** Whole tokens or USDC for a line. */
 const units = (raw: bigint | string, decimals: number) => fromRaw(raw, decimals);
 
-/** An offer of the config, in words. */
-export function describeOffer(w: OfferInput, usdc = 'USDC'): string {
+/** An offer of the config, in words (one that tracks a price: its settings, never its price now, as these words key the runner's notes). */
+export function describeOffer(w: BotOffer, usdc = 'USDC'): string {
   const what = `${w.side} ${w.total} ${w.symbol} (${w.min} to ${w.max} per trade)`;
   const mode = w.mode === 'instant' ? ' (instant: the buyer locks first)' : '';
+  if (w.track) return `${what} ${trackWords(w.side, w.track, usdc)}${mode}`;
   if (w.follow) {
     const pct = (w.follow.offsetBps / 100).toFixed(2).replace(/\.?0+$/, '');
     return `${what} following the reference price ${w.follow.offsetBps >= 0 ? '+' : ''}${pct}%, never ${w.side === 'sell' ? 'below' : 'above'} ${w.follow.limitPrice} ${usdc}${mode}`;
@@ -552,11 +629,16 @@ export function describeOffer(w: OfferInput, usdc = 'USDC'): string {
   return `${what} at ${w.price} ${usdc}${mode}`;
 }
 
-/** Whether a kept open offer is this config entry, as listed (mode, amounts, price or follow settings, accept setting). */
-export function sameOffer(k: LocalOffer, w: OfferInput, acceptOnTheirOwn: boolean): boolean {
+/**
+ * Whether a kept open offer is this config entry, as listed (mode, amounts,
+ * price or follow settings, accept setting). An entry that tracks a price is
+ * the same at any fixed price: the bot reprices its offer in place.
+ */
+export function sameOffer(k: LocalOffer, w: BotOffer, acceptOnTheirOwn: boolean): boolean {
   if (k.side !== w.side || k.symbol !== w.symbol || k.acceptOnTheirOwn !== acceptOnTheirOwn || k.mode !== (w.mode ?? 'standard')) return false;
   const raw = (v: string) => tokenToRaw(w.symbol, v).toString();
   if (k.tazTotal !== raw(w.total) || k.tazMin !== raw(w.min) || k.tazMax !== raw(w.max)) return false;
+  if (w.track) return k.follow === null;
   if (w.follow) {
     const f = k.follow;
     return !!f && f.offsetBps === w.follow.offsetBps && f.limitPrice === usdcToRaw(w.follow.limitPrice).toString()
@@ -568,21 +650,166 @@ export function sameOffer(k: LocalOffer, w: OfferInput, acceptOnTheirOwn: boolea
 /**
  * Why the bot cannot fill even the smallest trade of an offer now, or null
  * (a read that fails holds nothing back: every accept checks the funds again).
+ * An entry that tracks a price comes as the sync's priced view: a bid needs
+ * the smallest trade at its price now.
  */
-async function fundsShort(kit: BotKit, w: OfferInput, usdcSymbol: string): Promise<string | null> {
+async function fundsShort(kit: BotKit, w: BotOffer, usdcSymbol: string): Promise<string | null> {
   const t = tokenOf(w.symbol)!;
   const min = tokenToRaw(w.symbol, w.min);
+  // Worked out before the reads, so that an entry without a price fails here rather than reading as funded.
+  const need = w.side === 'buy' ? usdcFor(min, usdcToRaw(w.price ?? w.follow!.limitPrice), w.symbol) : 0n;
   try {
     if (w.side === 'sell') {
       const have = balanceOf(await kit.pha.balances(kit.address.pha), w.symbol) ?? 0n;
       return have >= min ? null : `this bot's Phantasma address holds ${amountText(have, t.decimals)} ${t.symbol}, less than the smallest trade (${w.min} ${t.symbol})`;
     }
-    const need = usdcFor(min, usdcToRaw(w.price ?? w.follow!.limitPrice), w.symbol);
     const have = (await kit.base.readFunds(kit.address.base)).usdc;
     return have >= need ? null : `this bot's Base address holds ${amountText(have, USDC_DECIMALS)} ${usdcSymbol}, less than the smallest trade needs (${amountText(need, USDC_DECIMALS)} ${usdcSymbol})`;
   } catch {
     return null;
   }
+}
+
+// ── Offers that track SOUL's price (`track`, soul-price.ts) ──────────────────
+//
+// The bot reads the entry's sources (a PriceReader, at their own pace), works out the entry's price now
+// (referenceOf, entryPrice, and pricesNow's rule that the bot never meets its own other side) and lists the entry at
+// it. At each price step it reprices a listed offer in place once the price has moved MOVE_BPS, and cancels it while
+// the entry has no price, or when the kit would refuse it at its new price; the accept guard holds any take that does
+// not fit the price now.
+
+/**
+ * An entry's price now: raw USDC per whole SOUL, whether its limitPrice held
+ * it there, and the reference it comes from; or why it has none (`cross`: its
+ * price now would meet the bot's own other side, pricesNow).
+ */
+export type TrackedPrice = { raw: bigint; clamped: boolean; ref: PriceReference } | { why: string; kind: NoPrice['kind'] | 'cross' };
+
+/** Whether `p` is a price, not the reason for none. */
+const isPriced = (p: TrackedPrice | null | undefined): p is { raw: bigint; clamped: boolean; ref: PriceReference } => !!p && 'raw' in p;
+
+/** An entry's price now from what `reader` keeps (it reads nothing): referenceOf, then entryPrice. This entry alone: pricesNow adds the rule that looks at the others. */
+export function trackedPrice(side: Side, t: TrackSettings, reader: PriceReader): TrackedPrice {
+  const ref = referenceOf(t, reader);
+  if (isNoPrice(ref)) return { why: ref.why, kind: ref.kind };
+  const p = entryPrice(side, t, ref);
+  return p ? { raw: p.raw, clamped: p.clamped, ref } : { why: 'its price works out at nothing', kind: 'zero' };
+}
+
+/**
+ * Every entry's price now, from what `reader` keeps (it reads nothing): for
+ * an entry that tracks a price, trackedPrice; null for any other. The bot
+ * never meets its own other side: a tracked bid has no price while its price
+ * now is at or over the price of one of the config's sells of the same token,
+ * and a tracked sell none while its price now is at or under the price of one
+ * of its bids (a fixed entry at its price, a tracked one at its own price now
+ * before this rule). Both tracked sides that meet have none. A following
+ * entry is left out: the bot does not know its price. The price step, the
+ * accept guard and the dry run all price the entries here.
+ */
+export function pricesNow(offers: readonly BotOffer[], reader: PriceReader): Array<TrackedPrice | null> {
+  const own = offers.map((w) => (w.track ? trackedPrice(w.side, w.track, reader) : null));
+  /** An entry's price as this rule sees it: a fixed price, or a tracked entry's own price now; null when it has none, or follows. */
+  const priceOf = (w: BotOffer, j: number): bigint | null => {
+    if (w.track) {
+      const p = own[j];
+      return isPriced(p) ? p.raw : null;
+    }
+    return w.price !== undefined ? usdcToRaw(w.price) : null;
+  };
+  return offers.map((w, i) => {
+    const p = own[i] ?? null;
+    if (!w.track || !isPriced(p)) return p;
+    const meets = offers.some((v, j) => {
+      if (j === i || v.symbol !== w.symbol || v.side === w.side) return false;
+      const other = priceOf(v, j);
+      return other !== null && (w.side === 'buy' ? p.raw >= other : p.raw <= other);
+    });
+    return meets ? { why: `its price now would meet this bot's own ${w.symbol} ${w.side === 'buy' ? 'sell' : 'bid'}`, kind: 'cross' } : p;
+  });
+}
+
+/** The sources the config's entries track, in the order "average" reads them (TRACK_SOURCES). */
+export function trackedSources(offers: readonly BotOffer[]): TrackSource[] {
+  return TRACK_SOURCES.filter((s) => offers.some((w) => w.track?.sources.includes(s)));
+}
+
+/** An entry as the kit lists it: without `track`, which only the runner reads. */
+function bareOffer(w: BotOffer): OfferInput {
+  const { track: _track, ...rest } = w;
+  return rest;
+}
+
+/**
+ * The config's entries as one sync (or a dry run) lists them: an entry that
+ * tracks a price and has one now gets it as its `price` (one new object, used
+ * for every identity check of that sync); any other entry is itself.
+ */
+function pricedView(offers: readonly BotOffer[], prices: ReadonlyArray<TrackedPrice | null>): BotOffer[] {
+  return offers.map((w, i) => {
+    const p = prices[i];
+    return w.track && isPriced(p) ? { ...w, price: plainAmount(p.raw, USDC_DECIMALS) } : w;
+  });
+}
+
+/** Per entry: its price now, when it tracks a price and has one (the matcher's tie-break). */
+const targetsOf = (prices: ReadonlyArray<TrackedPrice | null>): Array<bigint | null> => prices.map((p) => (isPriced(p) ? p.raw : null));
+
+/**
+ * Per entry: why an entry that tracks a price cannot be listed at its price
+ * now, else null (every other entry: null). It has no price (its reason), or
+ * the kit would refuse it at that price (check 7, in words that do not change
+ * with the price). Such an entry is not listed, and is not short of anything.
+ */
+function blockedOf(network: Network, offers: readonly BotOffer[], prices: ReadonlyArray<TrackedPrice | null>): Array<string | null> {
+  const view = pricedView(offers, prices);
+  return offers.map((w, i) => {
+    if (!w.track) return null;
+    const p = prices[i];
+    if (!isPriced(p)) return p?.why ?? 'its sources have not been read yet';
+    const refused = listingProblem(network, view[i]!);
+    return refused ? `at its price now the kit would refuse it (${refused})` : null;
+  });
+}
+
+/** Per entry: whether it can be listed at its price now (the matcher gives such tracked entries their offers first). */
+const readyOf = (blocked: ReadonlyArray<string | null>): boolean[] => blocked.map((b) => b === null);
+
+/** A reference price (1e-12 USD per SOUL) in words, as the lines print it: USD to 8 decimals ("0.00288682"). */
+export const usdText = (usd: bigint): string => plainAmount((usd + 5_000n) / 10_000n, 8);
+
+/** USDC text of raw units (the kit's own form: no separators). */
+const usdcText = (raw: bigint | string): string => plainAmount(BigInt(raw), USDC_DECIMALS);
+
+/**
+ * Why the kit refuses an entry at `raw` (check 7: `text`), in words. A
+ * smallest trade under the network's least USDC per trade names the min
+ * that lists it at that price, in whole tokens.
+ */
+function refusalWords(network: Network, w: BotOffer, raw: bigint, text: string, usdc: string): string {
+  const t = tokenOf(w.symbol)!;
+  const least = P2P_CONFIG[network].base.usdcMin;
+  if (raw > 0n && usdcFor(tokenToRaw(w.symbol, w.min), raw, w.symbol) < least) {
+    const unit = 10n ** BigInt(t.decimals);
+    const need = (least * unit + raw - 1n) / raw;
+    return `at ${usdcText(raw)} ${usdc} its smallest trade (${w.min} ${w.symbol}) is under ${usdcText(least)} ${usdc}; a min of ${(need + unit - 1n) / unit} ${w.symbol} lists it`;
+  }
+  return `the kit would refuse it at ${usdcText(raw)} ${usdc} (${text})`;
+}
+
+/** The lowest price at which an entry's smallest trade is still worth the network's least USDC per trade (raw USDC per whole token): a bid lists down to it (check 7). */
+export function lowestListed(network: Network, w: BotOffer): bigint {
+  const t = tokenOf(w.symbol)!;
+  const least = P2P_CONFIG[network].base.usdcMin;
+  const min = tokenToRaw(w.symbol, w.min);
+  return (least * 10n ** BigInt(t.decimals) + min - 1n) / min;
+}
+
+/** How far `limit` (raw USDC) is from a reference (1e-12 USD), in words: "12.6% under" or "11.9% over". */
+function limitWords(limit: bigint, usd: bigint): string {
+  const at = limit * 10n ** BigInt(USD_DECIMALS - USDC_DECIMALS);
+  const bps = ((at > usd ? at - usd : usd - at) * 10_000n) / usd;
+  return `${(Number(bps) / 100).toFixed(1)}% ${at >= usd ? 'over' : 'under'}`;
 }
 
 // ── Offers sized from the balances (cfg.sizeFromBalances) ────────────────────
@@ -612,11 +839,11 @@ function roundedDown(raw: bigint, decimals: number): bigint {
  * largest trade, and a following offer's amount per day, are lowered to that
  * total when they are larger. The entry itself at its own total.
  */
-export function sizedOffer(w: OfferInput, total: bigint): OfferInput {
+export function sizedOffer(w: BotOffer, total: bigint): BotOffer {
   const raw = (v: string) => tokenToRaw(w.symbol, v);
   if (total === raw(w.total)) return w;
   const as = plainAmount(total, tokenOf(w.symbol)!.decimals);
-  const out: OfferInput = { ...w, total: as, max: raw(w.max) > total ? as : w.max };
+  const out: BotOffer = { ...w, total: as, max: raw(w.max) > total ? as : w.max };
   if (w.follow?.dailyMax !== undefined && raw(w.follow.dailyMax) > total) out.follow = { ...w.follow, dailyMax: as };
   return out;
 }
@@ -627,14 +854,27 @@ export function sizedOffer(w: OfferInput, total: bigint): OfferInput {
  * offer listed at 163.28 is still this entry at the next start, whatever the
  * balance is by then.
  */
-export function sizedSame(k: LocalOffer, w: OfferInput, acceptOnTheirOwn: boolean): boolean {
+export function sizedSame(k: LocalOffer, w: BotOffer, acceptOnTheirOwn: boolean): boolean {
   if (k.side !== w.side || k.symbol !== w.symbol) return false;
   const total = BigInt(k.tazTotal);
   return total <= tokenToRaw(w.symbol, w.total) && sameOffer(k, sizedOffer(w, total), acceptOnTheirOwn);
 }
 
+/**
+ * Whether a kept open offer is config entry `w` by its terms, as the runner
+ * matches them: sameOffer, or with `sized` (sizeFromBalances) sizedSame.
+ * While the config has an entry that tracks a price (`tracking`), an entry
+ * with a fixed price is only an offer whose price history holds that one
+ * price: an offer the bot repriced is never a fixed entry's, even once its
+ * price is the entry's.
+ */
+export function offerFits(k: LocalOffer, w: BotOffer, o: { acceptOnTheirOwn: boolean; sized?: boolean; tracking?: boolean }): boolean {
+  if (!(o.sized ? sizedSame(k, w, o.acceptOnTheirOwn) : sameOffer(k, w, o.acceptOnTheirOwn))) return false;
+  return !o.tracking || !!w.track || !!w.follow || k.priceHistory.every((h) => h.price === k.price);
+}
+
 /** The balance an entry draws on, by name: its token's for a sell offer, the USDC for every buy offer. */
-const drawsOn = (w: OfferInput): string => (w.side === 'sell' ? `sell ${w.symbol}` : 'buy');
+const drawsOn = (w: BotOffer): string => (w.side === 'sell' ? `sell ${w.symbol}` : 'buy');
 
 /**
  * Whether a listing that failed says something of the board as a whole (it
@@ -649,7 +889,7 @@ function boardWide(e: unknown): boolean {
 }
 
 /** Why the kit's own checks would refuse to list this offer (check 7, and a following offer's own rules), or null. */
-function listingProblem(network: Network, o: OfferInput): string | null {
+function listingProblem(network: Network, o: BotOffer): string | null {
   const raw = (v: string) => tokenToRaw(o.symbol, v);
   const amounts = { symbol: o.symbol, tazTotal: raw(o.total), tazMin: raw(o.min), tazMax: raw(o.max) };
   if (!o.follow) return offerCheck(network, { ...amounts, price: usdcToRaw(o.price!) })?.text ?? null;
@@ -679,9 +919,9 @@ export type SizeStep =
   /** Listed, and left as it is; `why` when the bot would have listed it again but does not. */
   | { do: 'keep'; why?: string; more?: bigint; atMost?: boolean }
   /** Not listed: list this. */
-  | { do: 'list'; offer: OfferInput; more?: bigint; atMost?: boolean }
+  | { do: 'list'; offer: BotOffer; more?: bigint; atMost?: boolean }
   /** Cancel offer `id`, which has `left` left, then list this. */
-  | { do: 'relist'; id: number; left: bigint; offer: OfferInput; more?: bigint; atMost?: boolean }
+  | { do: 'relist'; id: number; left: bigint; offer: BotOffer; more?: bigint; atMost?: boolean }
   /** Cancel offer `id`: the bot cannot fill its smallest trade now. */
   | { do: 'unlist'; id: number; left: bigint; why: string }
   /** A take waits on offer `id`: decided at the next sync. */
@@ -691,8 +931,10 @@ export type SizeStep =
 
 export interface SizeInput {
   network: Network;
-  /** The config's offers, in its order. */
-  offers: readonly OfferInput[];
+  /** The config's offers, in its order (an entry that tracks a price: as the sync's priced view, with its price now when it has one). */
+  offers: readonly BotOffer[];
+  /** Per entry of `offers`: why an entry that tracks a price cannot be listed at its price now (no price, or the kit's refusal at it: it is then neither listed nor sized), else null. */
+  blocked?: ReadonlyArray<string | null>;
   /** The config's recurring orders: one order of each is held back from the balance it spends. */
   take: readonly TakeOrder[];
   /** Per entry of `offers`: its open listing, or null. */
@@ -771,7 +1013,7 @@ export function planSizes(x: SizeInput): SizePlan {
     return key === HOLD_USDC ? usdcToRaw(v) : tokenToRaw(key, v);
   };
   const pools = new Map<string, Pool | null>();
-  const poolOf = (w: OfferInput): Pool | null => {
+  const poolOf = (w: BotOffer): Pool | null => {
     const key = drawsOn(w);
     if (pools.has(key)) return pools.get(key)!;
     let p: Pool | null = null;
@@ -804,10 +1046,11 @@ export function planSizes(x: SizeInput): SizePlan {
     return p;
   };
 
-  // A buy offer draws on the USDC at its price; one that follows the reference price at its limit, the most it pays.
-  const priceOf = (w: OfferInput): bigint | null => (w.side === 'buy' ? usdcToRaw(w.price ?? w.follow!.limitPrice) : null);
+  // A buy offer draws on the USDC at its price; one that follows the reference price, or tracks a price, at its limit,
+  // the most it pays (its sizes then stay as they are while the price moves).
+  const priceOf = (w: BotOffer): bigint | null => (w.side === 'buy' ? usdcToRaw(w.track ? w.track.limitPrice : w.price ?? w.follow!.limitPrice) : null);
   /** What `tokens` of an entry take from its group: tokens of a sell, the USDC of a buy. */
-  const takesOf = (w: OfferInput, tokens: bigint): bigint => {
+  const takesOf = (w: BotOffer, tokens: bigint): bigint => {
     const price = priceOf(w);
     return price === null ? tokens : usdcFor(tokens, price, w.symbol);
   };
@@ -850,6 +1093,19 @@ export function planSizes(x: SizeInput): SizePlan {
       if (looked && listing) complete = false;
       const unread = w.side === 'sell' || !x.pha ? 'Phantasma balances' : `${x.usdcSymbol} balance`;
       steps.push(listing ? { do: 'keep' } : { do: 'none', why: `its ${unread} could not be read` });
+      return;
+    }
+    // An entry that tracks a price and cannot be listed at its price now (no price, or the kit's refusal at it):
+    // nothing is listed for it. A listing it still has (its cancel failed) keeps what it holds.
+    const blocked = x.blocked?.[i] ?? null;
+    if (blocked !== null) {
+      if (listing) {
+        steps.push({ do: 'keep' });
+        // One that is not looked at now was set aside above already.
+        if (looked) useOf(pool, takesOf(w, listing.left ?? listing.total));
+      } else {
+        steps.push({ do: 'none', why: blocked });
+      }
       return;
     }
     const use = (amount: bigint): void => useOf(pool, amount);
@@ -1027,6 +1283,16 @@ export async function runBot(o: RunBotOptions): Promise<number> {
     return 1;
   }
   say(`${dryRun ? 'Dry run' : 'Starting'} on ${cfg.network} with ${configPath}`);
+  // The price sources' keys (priceKeyFiles), from their 0600 files like the bot's own keys: never printed. A reader
+  // of SOUL's price for the entries that track it, which reads through priceFetch alone (none: it reads nothing).
+  let prices: PriceReader | undefined;
+  try {
+    const keys = await readPriceKeys(cfg.priceKeyFiles, cwd);
+    if (cfg.offers.some((w) => w.track)) prices = new PriceReader({ ...(o.priceFetch ? { fetch: o.priceFetch } : {}), keys, now });
+  } catch (e) {
+    say(`The bot did not start: ${explain(e)}`);
+    return 1;
+  }
   let kit: BotKit;
   try {
     kit = await (o.makeKit ?? createKit)(kitOptions(cfg, { cwd, mainnet, env, log: kitLog, internals: guard ? guard.internals : o.internals }));
@@ -1039,15 +1305,36 @@ export async function runBot(o: RunBotOptions): Promise<number> {
     const usdc = P2P_CONFIG[cfg.network].base.usdcSymbol;
     const report = await kit.preflight();
     const blocking = printPreflight(report, cfg, say);
-    if (dryRun) return await dryRunRest(kit, cfg, { say, usdc, blocking, refused: guard!.refused });
+    if (dryRun) return await dryRunRest(kit, cfg, { say, usdc, blocking, refused: guard!.refused, ...(prices ? { prices } : {}) });
     if (blocking.length) {
       say(`Not starting: ${blocking.join(', ')} (above) stops the start. Nothing was sent.`);
       return 1;
     }
-    return await trade(kit, cfg, { say, usdc, now, sleep, signals: o.signals ?? process });
+    return await trade(kit, cfg, { say, usdc, now, sleep, signals: o.signals ?? process, ...(prices ? { prices } : {}) });
   } finally {
     await kit.close().catch((e) => say(`The data directory could not be released cleanly (${explain(e)}).`));
   }
+}
+
+/** The keys of the price sources from the config's priceKeyFiles (paths resolved against `cwd`): 0600 files, as the bot's own keys. */
+async function readPriceKeys(files: PriceKeyFiles | undefined, cwd: string): Promise<PriceKeys> {
+  const keys: PriceKeys = {};
+  for (const s of KEYED_SOURCES) {
+    const name = s as keyof PriceKeyFiles;
+    const file = files?.[name];
+    if (!file) continue;
+    const path = resolve(cwd, file);
+    const buf = await readSecretFile(path, `${s} key`);
+    let key: string;
+    try {
+      key = buf.toString('utf8').trim();
+    } finally {
+      buf.fill(0);
+    }
+    if (!key) throw new SafetyError(SAFETY.KEY_FILE, `The ${s} key file ${path} is empty.`);
+    keys[name] = key;
+  }
+  return keys;
 }
 
 /**
@@ -1072,8 +1359,13 @@ export function printPreflight(report: PreflightReport, cfg: Pick<HostedBotConfi
   return blocking;
 }
 
-/** The rest of a dry run: the board's GETs and the plan. Sends nothing. */
-export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeFromBalances' | 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number } }): Promise<number> {
+/**
+ * The rest of a dry run: the board's GETs and the plan. Sends nothing. With
+ * an entry that tracks a price, it also looks at the price sources through
+ * `prices` (GETs only, of the sources that are due; without a reader, none is
+ * read) and says each source's price and each such entry's price now.
+ */
+export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeFromBalances' | 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number }; prices?: PriceReader }): Promise<number> {
   const { say, usdc } = x;
   let book: Offer[] | null = null;
   try {
@@ -1096,13 +1388,25 @@ export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers
     say(`Board: the reference price could not be read (${explain(e)}).`);
   }
   const kept = (await kit.store.listOffers()).filter((k) => k.closedAt == null);
+  const tracking = cfg.offers.some((w) => w.track);
+  // One look at the price sources of the entries that track a price, and each entry's price now from it.
+  const prices = tracking ? await pricesDryRun(kit.network, cfg.offers, { say, usdc, reader: x.prices ?? new PriceReader({ now: Date.now }) }) : cfg.offers.map(() => null);
+  const blocked = blockedOf(kit.network, cfg.offers, prices);
   if (cfg.sizeFromBalances === true) {
-    await sizedDryRun(kit, cfg, { say, usdc, book });
+    await sizedDryRun(kit, cfg, { say, usdc, book, prices, blocked });
   } else {
-    for (const w of cfg.offers) {
-      const same = kept.find((k) => sameOffer(k, w, cfg.acceptOnTheirOwn));
-      if (same) {
-        say(`Would keep offer #${same.id} listed: ${describeOffer(w, usdc)}.`);
+    const view = pricedView(cfg.offers, prices);
+    const { mine } = matchOffers(kept, view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, target: targetsOf(prices), ready: readyOf(blocked) });
+    for (const [i, w] of view.entries()) {
+      const k = mine[i];
+      if (w.track) {
+        // What the price step would do with its offer, then (when it has none left) what the sync would list.
+        if (k && trackedDryStep(kit.network, w, k, prices[i] ?? null, book, { say, usdc }) === 'stays') continue;
+        if (!k || isPriced(prices[i])) await trackedDryListing(kit, w, prices[i] ?? null, { say, usdc });
+        continue;
+      }
+      if (k) {
+        say(`Would keep offer #${k.id} listed: ${describeOffer(w, usdc)}.`);
         continue;
       }
       const short = await fundsShort(kit, w, usdc);
@@ -1112,10 +1416,27 @@ export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers
   for (const t of cfg.take) {
     say(`Would ${t.side} up to ${t.amount} ${t.symbol} every ${t.everyS} s, at ${t.side === 'buy' ? 'most' : 'least'} ${t.limit} ${usdc} per ${t.symbol}.`);
   }
+  if (tracking && !prices.some(isPriced)) say(unpricedWords(cfg.offers, prices));
   const r = x.refused();
   say(`Dry run done: nothing was sent (board writes refused: ${r.boardWrites}, chain sends refused: ${r.chainSends}).`);
   if (x.blocking.length) say(`A real start would stop here: ${x.blocking.join(', ')} (above).`);
   return x.blocking.length ? 1 : 0;
+}
+
+/**
+ * A dry run's closing line when no entry that tracks a price has one now, by
+ * the kinds of their reasons (each said above): their sources, the rule that
+ * the bot never meets its own other side, or anything else.
+ */
+function unpricedWords(offers: readonly BotOffer[], prices: ReadonlyArray<TrackedPrice | null>): string {
+  const kinds = offers.flatMap((w, i) => {
+    const p = prices[i];
+    return w.track && !isPriced(p) ? [p?.kind ?? 'stale'] : [];
+  });
+  const head = 'No entry that tracks a price could be priced now: a start would list none of them';
+  if (kinds.every((k) => k === 'stale' || k === 'too_few' || k === 'no_exchange')) return `${head} until their sources give a fresh SOUL price.`;
+  if (kinds.every((k) => k === 'cross')) return `${head} while their prices now would meet this bot's own other side of SOUL.`;
+  return `${head} until each has a price now (the reasons are above).`;
 }
 
 /** The option in words, for a start, a dry run and check-config: what is listed, how often the bot looks, what it holds back. */
@@ -1125,20 +1446,90 @@ export function sizingWords(cfg: Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'h
 }
 
 /** The words after a sized offer that lists less than its config entry allows. */
-const underTotal = (w: OfferInput, sized: OfferInput, usdc: string): string => (sized === w ? '' : ` (${w.side === 'sell' ? 'what the bot holds' : `what its ${usdc} covers`}; the config allows up to ${w.total} ${w.symbol})`);
+const underTotal = (w: BotOffer, sized: BotOffer, usdc: string): string => (sized === w ? '' : ` (${w.side === 'sell' ? 'what the bot holds' : `what its ${usdc} covers`}; the config allows up to ${w.total} ${w.symbol})`);
 
-/** The kept open offer of each config entry as the sizing matches them (sizedSame), and the open offers no entry lists. */
-function sizedMatch(open: readonly LocalOffer[], cfg: Pick<HostedBotConfig, 'offers' | 'acceptOnTheirOwn'>): { mine: Array<LocalOffer | null>; others: LocalOffer[] } {
+/**
+ * The kept open offer of each config entry, and the open offers no entry
+ * lists: the one matcher of the runner (its syncs, its price step and its dry
+ * runs), by offerFits (`sized`: sizeFromBalances; while an entry tracks a
+ * price, a fixed entry never takes an offer the bot repriced). First the
+ * entries with a price or a follow, in the config's order: each takes the
+ * first open offer that is it as listed, or with `sized` the largest that is
+ * it as the sizing lists it. Then each entry that tracks a price keeps the
+ * offer `prefer` (offer id to entry: the previous match) gives it, while that
+ * offer is open, unused and still fits it. Then the entries that track a
+ * price and have no offer yet, in two rounds: first those that can be listed
+ * at their price now (`ready`, per entry; missing: ready), then the others,
+ * taking only what is left; each round in the config's order, each entry
+ * taking an offer on its terms at whatever price it is listed at now: the
+ * largest total (with `sized`), then the price nearest the entry's price now
+ * (`target`; none: the lowest id). So each entry keeps the offer it had, and
+ * an entry that can list keeps its offer, though an earlier one with the same
+ * terms cannot list now.
+ */
+export function matchOffers(open: readonly LocalOffer[], offers: readonly BotOffer[], o: { acceptOnTheirOwn: boolean; sized?: boolean; target?: ReadonlyArray<bigint | null>; ready?: ReadonlyArray<boolean>; prefer?: ReadonlyMap<number, number> }): { mine: Array<LocalOffer | null>; others: LocalOffer[] } {
   const used = new Set<number>();
-  const mine = cfg.offers.map((w) => {
-    // The largest that fits: of two entries that differ in their total alone, the larger one keeps the larger listing
-    // (the first that fits would hand it the smaller, and the larger would be cancelled as no entry's).
-    const k = open.filter((o) => !used.has(o.id) && sizedSame(o, w, cfg.acceptOnTheirOwn))
-      .reduce<LocalOffer | null>((best, o) => (best === null || BigInt(o.tazTotal) > BigInt(best.tazTotal) ? o : best), null);
-    if (k) used.add(k.id);
-    return k;
-  });
+  const mine: Array<LocalOffer | null> = offers.map(() => null);
+  const tracking = offers.some((w) => !!w.track);
+  const fits = (k: LocalOffer, w: BotOffer): boolean => offerFits(k, w, { acceptOnTheirOwn: o.acceptOnTheirOwn, sized: o.sized === true, tracking });
+  /** Entry `i` takes the best of the unused open offers that fit it and that `may` allows, if any. */
+  const take = (i: number, may: (k: LocalOffer) => boolean): void => {
+    const w = offers[i]!;
+    const target = o.target?.[i] ?? null;
+    const gap = (k: LocalOffer): bigint => {
+      if (target === null) return 0n;
+      const p = BigInt(k.price);
+      return p > target ? p - target : target - p;
+    };
+    let best: LocalOffer | null = null;
+    for (const k of open) {
+      if (used.has(k.id) || !may(k) || !fits(k, w)) continue;
+      if (best === null) {
+        best = k;
+        continue;
+      }
+      // The largest that fits: of two entries that differ in their total alone, the larger one keeps the larger listing
+      // (the first that fits would hand it the smaller, and the larger would be cancelled as no entry's).
+      if (o.sized && BigInt(k.tazTotal) !== BigInt(best.tazTotal)) {
+        if (BigInt(k.tazTotal) > BigInt(best.tazTotal)) best = k;
+        continue;
+      }
+      if (!w.track) continue;
+      const g = gap(k), h = gap(best);
+      if (g < h || (g === h && k.id < best.id)) best = k;
+    }
+    if (best) {
+      used.add(best.id);
+      mine[i] = best;
+    }
+  };
+  offers.forEach((w, i) => { if (!w.track) take(i, () => true); });
+  // Each entry that tracks a price keeps the offer it had.
+  const prefer = o.prefer;
+  if (prefer) offers.forEach((w, i) => { if (w.track) take(i, (k) => prefer.get(k.id) === i); });
+  for (const ready of [true, false]) {
+    offers.forEach((w, i) => { if (w.track && !mine[i] && (o.ready?.[i] ?? true) === ready) take(i, () => true); });
+  }
   return { mine, others: open.filter((k) => !used.has(k.id)) };
+}
+
+/**
+ * Of the entries `js` (indexes, in the config's order), the one whose price
+ * now (`prices`) is nearest `price` (raw USDC): an entry with a price before
+ * one without, the first on a tie; undefined when `js` is empty.
+ */
+function nearestEntry(js: readonly number[], prices: ReadonlyArray<TrackedPrice | null>, price: bigint): number | undefined {
+  let best: number | undefined;
+  let bestGap: bigint | null = null;
+  for (const j of js) {
+    const p = prices[j];
+    const gap = isPriced(p) ? (p.raw > price ? p.raw - price : price - p.raw) : null;
+    if (best === undefined || (gap !== null && (bestGap === null || gap < bestGap))) {
+      best = j;
+      bestGap = gap;
+    }
+  }
+  return best;
 }
 
 /**
@@ -1147,12 +1538,19 @@ function sizedMatch(open: readonly LocalOffer[], cfg: Pick<HostedBotConfig, 'off
  * heartbeat is a write, which a dry run never sends), so it knows what is
  * left of an offer only while the board lists it.
  */
-async function sizedDryRun(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; book: readonly Offer[] | null }): Promise<void> {
-  const { say, usdc } = x;
+async function sizedDryRun(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; book: readonly Offer[] | null; prices: ReadonlyArray<TrackedPrice | null>; blocked: ReadonlyArray<string | null> }): Promise<void> {
+  const { say, usdc, blocked } = x;
   say(`${sizingWords(cfg, usdc)}.`);
   const all = await kit.store.listOffers();
-  const { mine, others } = sizedMatch(all.filter((k) => k.closedAt == null), cfg);
+  // As a sync sees the entries: one that tracks a price with its price now.
+  const view = pricedView(cfg.offers, x.prices);
+  const { mine, others } = matchOffers(all.filter((k) => k.closedAt == null), view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, sized: true, target: targetsOf(x.prices), ready: readyOf(blocked) });
   for (const k of others) say(`Would cancel offer #${k.id}: the config no longer lists it.`);
+  // The price step first: an offer it would cancel is left to the sizing as one without a listing.
+  mine.forEach((k, i) => {
+    const w = view[i]!;
+    if (k && w.track && trackedDryStep(kit.network, w, k, x.prices[i] ?? null, x.book, { say, usdc }) === 'gone') mine[i] = null;
+  });
   const trades = await kit.store.listTrades();
   const pha = cfg.offers.length ? await kit.pha.balances(kit.address.pha).catch(() => null) : null;
   const base = cfg.offers.some((w) => w.side === 'buy') ? await kit.base.readFunds(kit.address.base).catch(() => null) : null;
@@ -1161,17 +1559,168 @@ async function sizedDryRun(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 't
     const shown = x.book?.find((o) => o.id === k.id);
     return { id: k.id, total: BigInt(k.tazTotal), left: shown ? BigInt(shown.remaining) : null, hold: null };
   });
-  const plan = planSizes({ network: kit.network, offers: cfg.offers, take: cfg.take, listed, look: cfg.offers.map(() => true), pha, base, trades, kept: all, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc });
+  const plan = planSizes({ network: kit.network, offers: view, blocked, take: cfg.take, listed, look: cfg.offers.map(() => true), pha, base, trades, kept: all, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc });
   plan.steps.forEach((step, i) => {
-    const w = cfg.offers[i]!;
+    const w = view[i]!;
     const k = mine[i];
     const t = tokenOf(w.symbol)!;
-    if (step.do === 'list') say(`Would list: ${describeOffer(step.offer, usdc)}${underTotal(w, step.offer, usdc)}.`);
-    else if (step.do === 'relist') say(`Would cancel offer #${step.id}, which has ${units(step.left, t.decimals)} ${t.symbol} left, and list it again at ${w.side === 'sell' ? 'what the bot holds' : `what its ${usdc} covers`}: ${describeOffer(step.offer, usdc)}${underTotal(w, step.offer, usdc)}.`);
+    const at = (o: BotOffer): string => (w.track ? `, at ${o.price} ${usdc}` : '');
+    const none = blocked[i] ?? null;
+    if (step.do === 'list') say(`Would list: ${describeOffer(step.offer, usdc)}${underTotal(w, step.offer, usdc)}${at(step.offer)}.`);
+    else if (step.do === 'relist') say(`Would cancel offer #${step.id}, which has ${units(step.left, t.decimals)} ${t.symbol} left, and list it again at ${w.side === 'sell' ? 'what the bot holds' : `what its ${usdc} covers`}: ${describeOffer(step.offer, usdc)}${underTotal(w, step.offer, usdc)}${at(step.offer)}.`);
     else if (step.do === 'unlist') say(`Would cancel offer #${step.id}: ${step.why}.`);
-    else if (step.do === 'none') say(`Would not list ${describeOffer(w, usdc)} yet: ${step.why}.`);
-    else if (k) say(`Would keep offer #${k.id} listed: ${describeOffer(sizedOffer(w, BigInt(k.tazTotal)), usdc)}${step.do === 'keep' && step.why ? ` (${step.why})` : ''}.`);
+    // An entry that cannot be listed at its price now: that reason, as a start says it, whatever else the plan saw.
+    else if (step.do === 'none') say(`Would not list ${describeOffer(w, usdc)} ${none !== null ? 'now' : 'yet'}: ${none ?? step.why}.`);
+    // A kept offer of an entry that tracks a price: the price step's line said what becomes of it.
+    else if (k && !w.track) say(`Would keep offer #${k.id} listed: ${describeOffer(sizedOffer(w, BigInt(k.tazTotal)), usdc)}${step.do === 'keep' && step.why ? ` (${step.why})` : ''}.`);
   });
+}
+
+/**
+ * What a price step does with the kept offer `k` of an entry that tracks a
+ * price (the RELIST_AFTER rule aside, which needs the board's word on
+ * waiting takes): cancel it while the entry has no price, or while the board
+ * lists it past the entry's limitPrice; reprice it once its price now is
+ * MOVE_BPS from the price it is listed at (`listed`: the board's). When the
+ * board does not show it (null), the price the bot last set for it, its
+ * record's, stands for the board's; unless `doubt`: a reprice of it failed in
+ * this run, so its record may be ahead of the board, and it is repriced to
+ * its price now whatever the 0.5% rule says (`from` null: its price on the
+ * board is not known). Else leave it.
+ */
+function trackedMove(w: BotOffer, k: LocalOffer, p: TrackedPrice | null, listed: bigint | null, doubt: boolean, usdc: string): { do: 'pull'; why: string; when: string } | { do: 'reprice'; from: bigint | null; to: bigint } | { do: 'keep'; at: bigint } {
+  const t = w.track!;
+  if (!isPriced(p)) return { do: 'pull', why: p?.why ?? 'its sources have not been read yet', when: 'once it has a price' };
+  const limit = usdcToRaw(t.limitPrice);
+  if (listed !== null && (w.side === 'sell' ? listed < limit : listed > limit)) {
+    return { do: 'pull', why: `its listed price ${usdcText(listed)} ${usdc} is past its limitPrice ${t.limitPrice} ${usdc}`, when: 'at its price now' };
+  }
+  if (listed === null && doubt) return { do: 'reprice', from: null, to: p.raw };
+  const from = listed ?? BigInt(k.price);
+  const gap = p.raw > from ? p.raw - from : from - p.raw;
+  return gap * 10_000n >= from * BigInt(MOVE_BPS) ? { do: 'reprice', from, to: p.raw } : { do: 'keep', at: from };
+}
+
+/** A dry run's line for the kept offer of an entry that tracks a price: what the price step would do with it; 'gone' when it would cancel it. A dry run has made no reprice: it compares with the board's price, or its record's. */
+function trackedDryStep(network: Network, w: BotOffer, k: LocalOffer, p: TrackedPrice | null, book: readonly Offer[] | null, x: { say: (l: string) => void; usdc: string }): 'stays' | 'gone' {
+  const shown = book?.find((o) => o.id === k.id);
+  const m = trackedMove(w, k, p, shown ? BigInt(shown.price) : null, false, x.usdc);
+  if (m.do === 'pull') {
+    x.say(`Would cancel offer #${k.id}: ${m.why}.`);
+    return 'gone';
+  }
+  if (k.priceHistory.length >= RELIST_AFTER) {
+    x.say(`Would cancel offer #${k.id} to list it afresh: its price history holds ${k.priceHistory.length} prices (a start does so once no take waits on it).`);
+    return 'gone';
+  }
+  if (m.do === 'reprice') {
+    const refused = offerCheck(network, { symbol: k.symbol, tazTotal: k.tazTotal, tazMin: k.tazMin, tazMax: k.tazMax, price: m.to });
+    if (refused) {
+      x.say(`Would cancel offer #${k.id}: ${refusalWords(network, w, m.to, refused.text, x.usdc)}.`);
+      return 'gone';
+    }
+    x.say(`Would reprice offer #${k.id} from ${usdcText(m.from ?? BigInt(k.price))} to ${usdcText(m.to)} ${x.usdc}.`);
+    return 'stays';
+  }
+  x.say(`Would keep offer #${k.id} listed at ${usdcText(m.at)} ${x.usdc}: ${describeOffer(w, x.usdc)}.`);
+  return 'stays';
+}
+
+/** A dry run's line for an entry that tracks a price and has no offer: what the sync would list (`w`: the priced view). */
+async function trackedDryListing(kit: BotKit, w: BotOffer, p: TrackedPrice | null, x: { say: (l: string) => void; usdc: string }): Promise<void> {
+  const { say, usdc } = x;
+  if (!isPriced(p)) {
+    say(`Would not list ${describeOffer(w, usdc)} now: ${p?.why ?? 'its sources have not been read yet'}.`);
+    return;
+  }
+  const refused = listingProblem(kit.network, w);
+  if (refused) {
+    say(`Would not list ${describeOffer(w, usdc)} now: ${refusalWords(kit.network, w, p.raw, refused, usdc)}.`);
+    return;
+  }
+  const short = await fundsShort(kit, w, usdc);
+  say(short ? `Would not list ${describeOffer(w, usdc)} yet: ${short}.` : `Would list: ${describeOffer(w, usdc)}, at ${usdcText(p.raw)} ${usdc}.`);
+}
+
+/**
+ * Why a source's price is missing, and what to do about it, for a dry run. A
+ * source that takes a key and limits or refuses the bot: by whether a key is
+ * set now (`keySet`), whether the attempt shown sent one (`sent`), and whether
+ * the key set now can be sent (`sendable`, PriceReader.keySendable: a key
+ * that a header cannot carry is never sent).
+ */
+function sourceAdvice(s: TrackSource, kind: FailKind, keySet: boolean, sent: boolean, sendable: boolean): string {
+  const leave = `leave ${s} out of track.source`;
+  if (kind === 'no_fetch') return '';
+  if (KEYED_SOURCES.has(s) && (kind === 'rate_limited' || kind === 'refused')) {
+    if (sent && !keySet) return ': its next read is made without a key';
+    // A key set since the attempt shown, which sent none (a read without a key, before it was set): sent at the next
+    // read, unless a header cannot carry it.
+    if (keySet && !sent) return sendable ? ': its next read is made with its key' : `: check its key, or ${leave}`;
+    if (kind === 'refused' && keySet) return `: check its key, or ${leave}`;
+    if (sent) return `: its key allows no more reads for now; if it stays so, ${leave}`;
+    return `: set a key for it (keyless reads from an address that many share, such as a cloud's, run out soon), or ${leave}`;
+  }
+  if (kind === 'refused' || kind === 'not_listed') return `: ${leave}`;
+  return `: if it stays so, ${leave}`;
+}
+
+/**
+ * A dry run's look at the price sources (GETs only): it reads the ones that
+ * are due (a reader of its own: all of them; a host's shared reader: those
+ * not read within their pace, nor waiting after failures), then says each
+ * source's price or why it has none, as this look read it; a source it did
+ * not read now is shown as the reader keeps it, with its times (one that was
+ * due when the look began: the look had no time left for it). A source that
+ * takes a key says whether one is set now, and whether the attempt shown sent
+ * one. Then each entry's price now (pricesNow).
+ */
+async function pricesDryRun(network: Network, offers: readonly BotOffer[], x: { say: (l: string) => void; usdc: string; reader: PriceReader }): Promise<Array<TrackedPrice | null>> {
+  const { say, usdc, reader } = x;
+  const sources = trackedSources(offers);
+  // A source this look reads has its last attempt at this time or later.
+  const lookAt = reader.now();
+  await reader.look(sources);
+  const stamp = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  for (const s of sources) {
+    const st = reader.state(s);
+    const keySet = reader.keyed(s);
+    const sent = st?.keyed === true;
+    const key = !KEYED_SOURCES.has(s) ? '' : keySet ? (sent ? ' (with its key)' : ' (key set, not yet read with it)') : sent ? ' (no key; its last read sent one)' : ' (no key)';
+    const head = `SOUL price from ${s}${key}`;
+    if (!st) {
+      say(`${head}: not read in this dry run.`);
+      continue;
+    }
+    const f = st.failing;
+    const failure = f ? `${FAIL_WORDS[f.kind]} (${f.kind})${sourceAdvice(s, f.kind, keySet, sent, reader.keySendable(s))}` : '';
+    if (st.triedAt !== null && st.triedAt >= lookAt) {
+      if (f) say(`${head}: none now, ${failure}.`);
+      else if (st.usd !== null && st.at !== null) say(`${head}: ${usdText(BigInt(st.usd))} USD as of ${stamp(st.at)}.`);
+      continue;
+    }
+    // Not read by this look: a host's shared reader read it within its pace, it waits after failures, or it was due and
+    // the look's time ran out before it (slow sources, or other bots' looks holding the shared reader's turn).
+    const when = st.nextAt <= lookAt ? 'due, but this look had no time left for it' : `its next read is due at ${stamp(st.nextAt)}`;
+    const kept = `${head}: not read now (${when}); kept:`;
+    if (f) say(`${kept} none since ${stamp(f.since)}, ${failure}.`);
+    else if (st.usd !== null && st.at !== null) say(`${kept} ${usdText(BigInt(st.usd))} USD as of ${stamp(st.at)}.`);
+  }
+  const prices = pricesNow(offers, reader);
+  offers.forEach((w, i) => {
+    const p = prices[i];
+    if (!w.track) return;
+    const head = `Tracked: ${describeOffer(w, usdc)}`;
+    if (!isPriced(p)) {
+      say(`${head}: no price now: ${p?.why ?? 'its sources have not been read yet'}.`);
+      return;
+    }
+    const apart = p.ref.used.length > 1 ? ` (${(p.ref.spreadBps / 100).toFixed(1)}% apart)` : '';
+    const held = p.clamped ? ' (held at its limitPrice)' : '';
+    const bid = w.side === 'buy' ? `; as a bid it lists down to ${usdcText(lowestListed(network, w))} ${usdc}, where its smallest trade is worth ${usdcText(P2P_CONFIG[network].base.usdcMin)} ${usdc}` : '';
+    say(`${head}: SOUL at ${usdText(p.ref.usd)} USD on ${sourceWords(p.ref.used)}${apart}, so ${usdcText(p.raw)} ${usdc} now${held}; its limitPrice is ${limitWords(usdcToRaw(w.track.limitPrice), p.ref.usd)} SOUL's price${bid}.`);
+  });
+  return prices;
 }
 
 /** The book per token, in words: open asks and bids with the best price of each side. */
@@ -1267,6 +1816,25 @@ export interface TradeSession {
    * start.
    */
   readonly sized?: { load(): number | null | Promise<number | null>; save(at: number, said?: string): void | Promise<void> };
+  /** Where each price step leaves the state of the entries that track a price (for the host's status). A save that fails changes nothing. */
+  readonly tracked?: { save(s: TrackedStatus): void | Promise<void> };
+}
+
+/** The entries that track a price as the latest price step left them (TradeSession.tracked). */
+export interface TrackedStatus {
+  /** When that step ran (ms). */
+  at: number;
+  /** Each such entry, in the config's order. */
+  entries: Array<{
+    /** The entry in words (describeOffer). */
+    offer: string;
+    /** Its price now (USDC per SOUL, as text), or null when it has none. */
+    price: string | null;
+    /** Its offer on the board and the price it is listed at (USDC text), or null when it has none. */
+    listed: { id: number; price: string } | null;
+    /** Why it has no price now, or null. */
+    why: string | null;
+  }>;
 }
 
 /** What trade() returns when its session ended (TradeSession.until): nothing was stopped, and the next session carries on. */
@@ -1283,6 +1851,12 @@ export interface TradeOptions {
   signals: SignalSource;
   /** Run as one session of a host (TradeSession) rather than until a Ctrl-C. */
   session?: TradeSession;
+  /**
+   * Reads SOUL's price for the entries that track it (`track`): runBot
+   * makes one, a host one for all of its bots. Without it such an entry gets
+   * a reader with no fetch, which reads nothing, and it is never listed.
+   */
+  prices?: PriceReader;
 }
 
 /**
@@ -1357,18 +1931,321 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     return until;
   };
 
+  const halted = (): boolean => stopping || runCtl.signal.aborted;
+
+  // ── Offers that track a price (`track`) ─────────────────────────────────────
+  const tracking = cfg.offers.some((w) => w.track);
+  /** The sources the entries track: each price step reads the due ones. */
+  const trackSources = trackedSources(cfg.offers);
+  /** Reads SOUL's price: the host's (shared by its bots) or this run's own; without a fetch it reads nothing. */
+  const reader: PriceReader | null = tracking ? x.prices ?? new PriceReader({ now }) : null;
+  /** Per entry: its price now (an entry that tracks a price; pricesNow), from the latest price step; null for every other entry. */
+  let prices: Array<TrackedPrice | null> = cfg.offers.map(() => null);
+  /** Per entry: why an entry that tracks a price cannot be listed at its price now (blockedOf), from the same step; null for every other entry. The syncs and the matcher go by it. */
+  let blocked: Array<string | null> = blockedOf(cfg.network, cfg.offers, prices);
+  /** The kept open offers of the entries that track a price: offer id, entry. From the latest step's match and every listing since; each match keeps them where it can (`prefer`). */
+  const trackedBy = new Map<number, number>();
+  /**
+   * Such offers that closed since a step mapped them (the board closed one fully taken while its last take may still
+   * wait, or a reprice found it closed): offer id, the entry that listed it, and when the bot saw it closed. The accept
+   * guard judges a take on one by that entry. Forgotten after TAKE_SEEN_MS (the board cancels a take after two minutes).
+   */
+  const closedBy = new Map<number, { i: number; at: number }>();
+  /** Such offers whose cancel failed (UNCONFIRMED), with what to say once it is done: their takes are held, and each price step tries the cancel again. */
+  const unconfirmed = new Map<number, { why: string; when: string }>();
+  /**
+   * Such offers whose reprice failed in this run (not a refusal of the kit, nor a close): their record may be ahead of
+   * the board, so while the board's list does not show them they are repriced to their price now. A reprice that
+   * succeeds, or the board's list showing the offer, clears it.
+   */
+  const boardDoubt = new Set<number>();
+  /**
+   * When the accept guard first saw each take on such an offer (ms), or just after a reading of its entry's exchanges
+   * that the guard saw timed after now (the machine's clock stepped back since that read): a price read before that
+   * does not count for it.
+   */
+  const takeSeen = new Map<number, number>();
+  /** The exchange sources a waiting take wants read now: the loop runs a price step for it (FORCE_GAP_MS after the last at the soonest). */
+  const forceWanted = new Set<TrackSource>();
+  /** When the last price step started (ms). */
+  let steppedAt = Number.NEGATIVE_INFINITY;
+  /** The key of the note that says why entry `i` is not listed, as its mode's sync keys it. */
+  const postKey = (i: number): string => (sizing ? `post:${i}:${describeOffer(cfg.offers[i]!)}` : `post:${describeOffer(cfg.offers[i]!)}`);
+  /** Whether a kept offer is entry `w` by its terms, as the syncs match them (offerFits; with sizeFromBalances: at the offer's own total). */
+  const fitsEntry = (k: LocalOffer, w: BotOffer): boolean => offerFits(k, w, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, sized: sizing, tracking });
+
+  /** Whether the board shows no take on `k` waiting for the bot's answer (which a cancel would cancel); false when one waits, or the board does not say. */
+  const noTakeWaits = async (k: LocalOffer): Promise<boolean> => {
+    try {
+      const ours = new Set((await kit.store.listTrades()).map((t) => t.id));
+      const a = await kit.board.heartbeat(k.id, k.makerToken, { retries: 1, maxRetryAfter: 10 });
+      return a.offer.status === 'open' && !a.trades.some((t) => t.status === 'requested' || !ours.has(t.id));
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Cancel offer `k` of entry `i` (a pull): true once it is cancelled, said as
+   * `line` when given. When the cancel fails the offer stays matched and is
+   * UNCONFIRMED: its takes are held, its entry is not listed again, and the
+   * next price step tries the cancel again. 'wide': it failed for the board as
+   * a whole.
+   */
+  const pull = async (k: LocalOffer, i: number, why: string, when: string, line?: string): Promise<boolean | 'wide'> => {
+    try {
+      await kit.cancelOffer(k.id);
+    } catch (e) {
+      unconfirmed.set(k.id, { why, when });
+      note(`pull:${k.id}`, `Offer #${k.id} could not be cancelled yet (${explain(e)}): its takes are not accepted until it is.`);
+      return boardWide(e) ? 'wide' : false;
+    }
+    unconfirmed.delete(k.id);
+    trackedBy.delete(k.id);
+    boardDoubt.delete(k.id);
+    notes.delete(`pull:${k.id}`);
+    say(line ?? `Offer #${k.id} cancelled: ${why}; the bot lists it again ${when}.`);
+    // Its entry's next listing starts afresh, with no waits of a take counted (sizeFromBalances).
+    if (i >= 0) {
+      waited.delete(i);
+      again.delete(i);
+    }
+    return true;
+  };
+
+  /**
+   * The price step (with an entry that tracks a price), before each sync and
+   * when a waiting take asks for a fresh price: a look at the sources, each
+   * such entry's price now, and for each of their kept offers a cancel tried
+   * again, a pull, a reprice in place, or nothing. The host's status gets
+   * what it left.
+   */
+  const priceStep = async (): Promise<void> => {
+    const force = [...forceWanted];
+    forceWanted.clear();
+    steppedAt = now();
+    for (const [id, at] of takeSeen) {
+      if (steppedAt - at <= TAKE_SEEN_MS) continue;
+      takeSeen.delete(id);
+      notes.delete(`guard:${id}`);
+    }
+    for (const [id, c] of closedBy) if (steppedAt - c.at > TAKE_SEEN_MS) closedBy.delete(id);
+    for (const line of await reader!.look(trackSources, { signal: runCtl.signal, stop: () => stopping, force })) say(line);
+    if (halted()) return;
+    prices = pricesNow(cfg.offers, reader!);
+    blocked = blockedOf(cfg.network, cfg.offers, prices);
+    const open = (await kit.store.listOffers()).filter((k) => k.closedAt == null);
+    for (const id of [...unconfirmed.keys()]) if (!open.some((k) => k.id === id)) unconfirmed.delete(id);
+    // Each entry keeps the offer it had (the latest match, and every listing since).
+    const { mine } = matchOffers(open, cfg.offers, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, sized: sizing, target: targetsOf(prices), ready: readyOf(blocked), prefer: trackedBy });
+    // Swapped in at once, after the store's answer: the accept guard never sees a map that is half made. An offer the
+    // map held that is no longer open (the board closed it fully taken, and its last take may still wait) keeps the
+    // entry that listed it, for the guard.
+    const openIds = new Set(open.map((k) => k.id));
+    for (const [id, i] of trackedBy) if (!openIds.has(id)) closedBy.set(id, { i, at: now() });
+    trackedBy.clear();
+    const listed = mine.map((k, i) => (k && cfg.offers[i]!.track ? k : null));
+    listed.forEach((k, i) => { if (k) trackedBy.set(k.id, i); });
+    // Their prices on the board: a reprice writes the bot's record before the board takes it.
+    let book: Offer[] | null = null;
+    if (listed.some(Boolean)) {
+      try {
+        book = await kit.board.offers({ symbol: 'SOUL' }, { ...BOOK_CALL, signal: runCtl.signal });
+        notes.delete('track:book');
+      } catch (e) {
+        if (halted()) return;
+        note('track:book', `The board's list of SOUL offers could not be read now (${explain(e)}): each tracked offer is compared with the price the bot last set for it, and one whose reprice failed in this run is repriced to its price now.`);
+      }
+    }
+    const repriced = new Map<number, bigint>();
+    let pass = true;
+    // A cancel that failed is tried again first, whatever the price says now.
+    for (const k of open) {
+      const u = unconfirmed.get(k.id);
+      if (!u || !pass) continue;
+      if (halted()) return;
+      const i = listed.findIndex((l) => l?.id === k.id);
+      // Its reason is the one it was asked for; once its entry can be listed at its price now, the bot says so instead.
+      const line = i >= 0 && blocked[i] === null ? `Offer #${k.id} cancelled: its cancel was asked for when ${u.why}; the bot lists its entry again at its price now.` : undefined;
+      const r = await pull(k, i, u.why, u.when, line);
+      if (r === true && i >= 0) listed[i] = null;
+      if (r === 'wide') pass = false;
+    }
+    for (const [i, w] of cfg.offers.entries()) {
+      const k = listed[i];
+      if (!w.track || !k || unconfirmed.has(k.id)) continue;
+      if (!pass || halted()) break;
+      const p = prices[i] ?? null;
+      const shown = book?.find((o) => o.id === k.id);
+      if (shown) boardDoubt.delete(k.id);
+      const m = trackedMove(w, k, p, shown ? BigInt(shown.price) : null, boardDoubt.has(k.id), usdc);
+      let why: string | null = null, when = '';
+      if (m.do === 'pull') {
+        why = m.why;
+        when = m.when;
+      } else if (k.priceHistory.length >= RELIST_AFTER && (await noTakeWaits(k))) {
+        why = `its price history holds ${k.priceHistory.length} prices, and a new listing starts it again`;
+        when = 'at its price now';
+      }
+      if (why !== null) {
+        if (halted()) break;
+        const r = await pull(k, i, why, when);
+        if (r === true) {
+          listed[i] = null;
+          // Said just now: the sync does not say it again while it stays so.
+          if (!isPriced(p)) notes.set(postKey(i), `Not listing ${describeOffer(w, usdc)} now: ${p?.why ?? 'its sources have not been read yet'}.`);
+        }
+        if (r === 'wide') pass = false;
+        continue;
+      }
+      if (m.do !== 'reprice' || !isPriced(p)) continue;
+      if (halted()) break;
+      try {
+        await kit.repriceOffer(k.id, { price: usdcText(m.to) });
+        boardDoubt.delete(k.id);
+        repriced.set(k.id, m.to);
+        notes.delete(`reprice:${k.id}`);
+        const soul = `SOUL at ${usdText(p.ref.usd)} USD on ${sourceWords(p.ref.used)}, ${marginText(w.side, w.track.marginBps)}`;
+        say(m.from === null
+          ? `Offer #${k.id} repriced to ${usdcText(m.to)} ${usdc} (its price on the board was not known; ${soul}).`
+          : `Offer #${k.id} repriced from ${usdcText(m.from)} to ${usdcText(m.to)} ${usdc} (${soul}).`);
+      } catch (e) {
+        if (e instanceof SafetyError && e.code === 'OFFER_INVALID') {
+          // Check 7 at the new price, before anything was sent: listed at the old price no longer, listed again once it can be.
+          const r = await pull(k, i, refusalWords(cfg.network, w, m.to, e.detail, usdc), 'once the kit takes it at its price');
+          if (r === true) listed[i] = null;
+          if (r === 'wide') pass = false;
+        } else if (e instanceof BoardError && e.code === 'CLOSED') {
+          // Closed on the board (filled, or cancelled where the bot's record missed it): recorded, and listed afresh. Its
+          // last take may still wait: the guard judges it by this entry.
+          try {
+            await kit.cancelOffer(k.id);
+            listed[i] = null;
+            trackedBy.delete(k.id);
+            closedBy.set(k.id, { i, at: now() });
+            say(`Offer #${k.id} is closed on the board: the bot lists its entry afresh.`);
+          } catch (e2) {
+            note(`cancel:${k.id}`, `Offer #${k.id}, which the board has closed, could not be recorded as closed yet (${explain(e2)}).`);
+          }
+        } else {
+          // The record may now be ahead of the board: its price there is not known until the board shows it again.
+          boardDoubt.add(k.id);
+          note(`reprice:${k.id}`, `Offer #${k.id} could not be repriced yet (${explain(e)}); the bot tries again at its next price step.`);
+          if (boardWide(e)) pass = false;
+        }
+      }
+    }
+    if (!session?.tracked) return;
+    const entries: TrackedStatus['entries'] = [];
+    cfg.offers.forEach((w, i) => {
+      if (!w.track) return;
+      const p = prices[i] ?? null;
+      const k = listed[i];
+      const shown = k ? book?.find((o) => o.id === k.id) : undefined;
+      const at = k ? repriced.get(k.id) ?? (shown ? BigInt(shown.price) : BigInt(k.price)) : null;
+      entries.push({
+        offer: describeOffer(w, usdc), price: isPriced(p) ? usdcText(p.raw) : null,
+        listed: k && at !== null ? { id: k.id, price: usdcText(at) } : null, why: isPriced(p) ? null : p?.why ?? 'its sources have not been read yet'
+      });
+    });
+    try {
+      await session.tracked.save({ at: now(), entries });
+    } catch {
+      // The status only: the next step saves it again.
+    }
+  };
+
+  /**
+   * The accept guard (botPolicy's `tracked`), with an entry that tracks a
+   * price. It takes the take's offer by its terms, whatever its record says of
+   * being open (the board may have closed it fully taken while this take
+   * waits): the tracked entry the latest match gave it, or the one that listed
+   * it when it closed since (closedBy), while it still fits it; else an entry
+   * without `track` that it fits (offerFits: never an offer the bot repriced),
+   * whose takes keep the kit's own rule (a fixed entry's at its price only, a
+   * following entry's by its follow settings); else, of the tracked entries it
+   * fits, the one whose price now is nearest the offer's price, one that can
+   * be listed now first; else it is no entry's (the bot cancels it), and its
+   * takes are held. A take on an offer of a tracked entry is accepted only when
+   * the offer is not waiting for a cancel (UNCONFIRMED), the entry has a price
+   * now (pricesNow), made with a read of one of its exchanges after the take
+   * came (when it tracks one; the guard asks the loop to read them now; a
+   * reading timed after now, as the machine's clock stepped back since it was
+   * read, never counts as one, not even once the clock has passed its time
+   * again), the take's price is within the entry's limitPrice, and it is no
+   * worse for the bot than the price now by more than TAKE_SLIP_BPS. Else the
+   * take is held: the kit asks again a few seconds later, and the board
+   * cancels a take never answered after two minutes.
+   */
+  const guard = async (t: Trade, offer: LocalOffer): Promise<boolean> => {
+    const hold = (why: string): boolean => {
+      note(`guard:${t.id}`, `Take #${t.id} on offer #${offer.id} waits: ${why}.`);
+      return false;
+    };
+    if (unconfirmed.has(offer.id)) return hold('the offer could not be cancelled yet, and its takes are not accepted until it is');
+    let atNow: Array<TrackedPrice | null> | null = null;
+    let i = trackedBy.get(offer.id) ?? closedBy.get(offer.id)?.i;
+    if (i === undefined || !cfg.offers[i]?.track || !fitsEntry(offer, cfg.offers[i]!)) {
+      const plain = cfg.offers.find((w) => !w.track && fitsEntry(offer, w));
+      if (plain) {
+        if (plain.follow || BigInt(t.price) === usdcToRaw(plain.price!)) return true;
+        return hold(`its price ${usdcText(BigInt(t.price))} ${usdc} is not the entry's price ${plain.price} ${usdc}`);
+      }
+      atNow = pricesNow(cfg.offers, reader!);
+      const ready = readyOf(blockedOf(cfg.network, cfg.offers, atNow));
+      const fitting = [...cfg.offers.keys()].filter((j) => cfg.offers[j]!.track && fitsEntry(offer, cfg.offers[j]!));
+      const canList = fitting.filter((j) => ready[j]);
+      i = nearestEntry(canList.length ? canList : fitting, atNow, BigInt(offer.price));
+      if (i === undefined) return hold('no entry of the config lists this offer as it is listed now: the bot cancels it');
+    }
+    const w = cfg.offers[i]!;
+    const tr = w.track!;
+    const exchanges = tr.sources.filter((s) => EXCHANGES.has(s));
+    const seenAt = now();
+    if (!takeSeen.has(t.id)) takeSeen.set(t.id, seenAt);
+    // A reading of its exchanges timed after now was read before the machine's clock stepped back: it never counts as
+    // read after the take, not even once the clock has passed its time again. Only a reading after it does.
+    for (const s of exchanges) {
+      const readAt = reader!.state(s)?.readAt ?? null;
+      if (readAt !== null && readAt > seenAt) takeSeen.set(t.id, Math.max(takeSeen.get(t.id)!, readAt + 1));
+    }
+    const first = takeSeen.get(t.id)!;
+    const p = (atNow ?? pricesNow(cfg.offers, reader!))[i] ?? null;
+    if (!isPriced(p)) return hold(p?.why ?? 'its sources have not been read yet');
+    if (exchanges.length && p.ref.freshAt < first) {
+      for (const s of exchanges) forceWanted.add(s);
+      wakeUp();
+      return hold(`a price from ${sourceWords(exchanges)} read after it came (the bot reads ${exchanges.length > 1 ? 'them' : 'it'} now)`);
+    }
+    const price = BigInt(t.price);
+    const limit = usdcToRaw(tr.limitPrice);
+    if (w.side === 'sell' ? price < limit : price > limit) {
+      return hold(`its price ${usdcText(price)} ${usdc} is ${w.side === 'sell' ? 'under' : 'over'} the entry's limitPrice ${tr.limitPrice} ${usdc}`);
+    }
+    const slip = w.side === 'sell' ? price * 10_000n < p.raw * BigInt(10_000 - TAKE_SLIP_BPS) : price * 10_000n > p.raw * BigInt(10_000 + TAKE_SLIP_BPS);
+    if (slip) return hold(`its price ${usdcText(price)} ${usdc} is more than ${TAKE_SLIP_BPS / 100}% ${w.side === 'sell' ? 'under' : 'over'} the offer's price now`);
+    notes.delete(`guard:${t.id}`);
+    return true;
+  };
+
   const syncOffers = async (): Promise<void> => {
     // Read before the kept offers: run() keeps the offer a create made before it clears the create's entry, so what
     // was made is never missing from both.
     const held = await unsettledUntil('offer');
     const kept = (await kit.store.listOffers()).filter((k) => k.closedAt == null);
-    const used = new Set<number>();
-    for (const w of cfg.offers) {
+    // This sync's entries: one that tracks a price with its price now (one object for every check of this sync).
+    const view = pricedView(cfg.offers, prices);
+    const { mine, others } = matchOffers(kept, view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, target: targetsOf(prices), ready: readyOf(blocked), prefer: trackedBy });
+    mine.forEach((k, i) => { if (k && view[i]!.track) trackedBy.set(k.id, i); });
+    for (const [i, w] of view.entries()) {
       if (stopping || runCtl.signal.aborted) return;
+      if (mine[i]) continue;
       const key = `post:${describeOffer(w)}`;
-      const same = kept.find((k) => !used.has(k.id) && sameOffer(k, w, cfg.acceptOnTheirOwn));
-      if (same) {
-        used.add(same.id);
+      // An entry that tracks a price and cannot be listed at its price now: no price, or check 7 at it (the kit's own
+      // refusal, in words that do not change with the price).
+      const none = blocked[i] ?? null;
+      if (none !== null) {
+        note(key, `Not listing ${describeOffer(w, usdc)} now: ${none}.`);
         continue;
       }
       if (now() < held) {
@@ -1382,16 +2259,21 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
         continue;
       }
       try {
-        const rec = await kit.postOffer({ ...w, acceptOnTheirOwn: cfg.acceptOnTheirOwn });
-        used.add(rec.id);
+        const rec = await kit.postOffer({ ...bareOffer(w), acceptOnTheirOwn: cfg.acceptOnTheirOwn });
         notes.delete(key);
-        say(`Listed offer #${rec.id}: ${describeOffer(w, usdc)}.`);
+        if (w.track) {
+          trackedBy.set(rec.id, i);
+          say(`Listed offer #${rec.id}: ${describeOffer(w, usdc)}, at ${w.price} ${usdc} now.`);
+        } else {
+          say(`Listed offer #${rec.id}: ${describeOffer(w, usdc)}.`);
+        }
       } catch (e) {
         note(key, `Could not list ${describeOffer(w, usdc)}: ${explain(e)}`);
       }
     }
-    for (const k of kept) {
-      if (used.has(k.id) || stopping || runCtl.signal.aborted) continue;
+    for (const k of others) {
+      // An offer whose pull failed is the price step's: it tries that cancel again, with its own reason.
+      if (unconfirmed.has(k.id) || stopping || runCtl.signal.aborted) continue;
       try {
         await kit.cancelOffer(k.id);
         say(`Offer #${k.id} cancelled: the config no longer lists it.`);
@@ -1441,10 +2323,16 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     const held = await unsettledUntil('offer');
     const heldUntil = (i: number): number => Math.max(settling.get(i) ?? 0, held);
     const all = await kit.store.listOffers();
-    const { mine, others } = sizedMatch(all.filter((k) => k.closedAt == null), cfg);
+    // This sync's entries: one that tracks a price with its price now (one object for every check of this sync); why
+    // one that cannot be listed at its price now is not listed is the price step's `blocked`.
+    const view = pricedView(cfg.offers, prices);
+    const { mine, others } = matchOffers(all.filter((k) => k.closedAt == null), view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, sized: true, target: targetsOf(prices), ready: readyOf(blocked), prefer: trackedBy });
+    mine.forEach((k, i) => { if (k && view[i]!.track) trackedBy.set(k.id, i); });
     // An offer no entry lists goes first: what it promised is then free for the entries.
     for (const k of others) {
       if (halted()) return;
+      // An offer whose pull failed is the price step's: it tries that cancel again, with its own reason.
+      if (unconfirmed.has(k.id)) continue;
       try {
         await kit.cancelOffer(k.id);
         say(`Offer #${k.id} cancelled: the config no longer lists it.`);
@@ -1453,8 +2341,14 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       }
     }
     if (cfg.offers.length === 0) return;
-    if (now() < held && mine.some((k) => !k)) note('unsettled', `Not listing what has no listing yet: ${UNSETTLED}.`);
+    if (now() < held && mine.some((k, i) => !k && blocked[i] === null)) note('unsettled', `Not listing what has no listing yet: ${UNSETTLED}.`);
     else notes.delete('unsettled');
+    // An entry that tracks a price and cannot be listed at its price now (no price, or the kit's refusal at it) is not
+    // listed, and not sized: said here, as a look may not come.
+    view.forEach((w, i) => {
+      const none = blocked[i] ?? null;
+      if (!mine[i] && none !== null) note(`post:${i}:${describeOffer(w)}`, `Not listing ${describeOffer(w, usdc)} now: ${none}.`);
+    });
     // The trades first, then the balances: a lock that lands in between is counted twice (still owed, and gone from
     // the balance), never not at all.
     const trades = await kit.store.listTrades();
@@ -1472,7 +2366,9 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       if (full || again.has(i)) return true;
       return w.follow?.dailyMax === undefined && BigInt(k.tazTotal) - taken[i]! < tokenToRaw(w.symbol, w.min) && usedUp.get(k.id) !== taken[i];
     });
-    const unlisted = cfg.offers.map((_, i) => !mine[i] && now() >= heldUntil(i));
+    // An entry that cannot be listed at its price now is left out: it is not short of anything, and nothing is read for
+    // it; it is listed at the first sync after its price allows it.
+    const unlisted = cfg.offers.map((_, i) => !mine[i] && now() >= heldUntil(i) && blocked[i] === null);
     const missing = unlisted.map((u, i) => (u ? String(i) : '')).join(',');
     if (!look.some(Boolean) && (!unlisted.some(Boolean) || (missing === shortOf && now() < shortUntil))) return;
     if (halted()) return;
@@ -1542,7 +2438,7 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       listed.push({ id: k.id, total: BigInt(k.tazTotal), left: facts?.left ?? null, hold: waits ? 'take' : facts?.paused ? 'paused' : null });
     }
     if (halted()) return;
-    const plan = planSizes({ network: cfg.network, offers: cfg.offers, take: cfg.take, listed, look, pha, base, trades, kept: all, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc });
+    const plan = planSizes({ network: cfg.network, offers: view, blocked, take: cfg.take, listed, look, pha, base, trades, kept: all, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc });
     let undecided = !plan.complete;
     /** After a refused cancel, or a listing that failed for more than its own offer's sake: nothing more is cancelled in this look. */
     let noMoreCancels = false;
@@ -1552,7 +2448,7 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     const waits = new Set<number>();
     const did = { listed: 0, again: 0, cancelled: 0, same: 0, failed: 0 };
     const atTotal: string[] = [];
-    const atItsTotal = (w: OfferInput, step: SizeStep): void => {
+    const atItsTotal = (w: BotOffer, step: SizeStep): void => {
       if (!('more' in step) || step.more === undefined) return;
       const amount = `${units(step.more, tokenOf(w.symbol)!.decimals)} ${w.symbol}`;
       atTotal.push(step.atMost
@@ -1560,7 +2456,7 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
         : `${w.side} ${w.symbol} (its total is ${w.total} ${w.symbol}, and the bot could list ${amount} more: raise its total and max)`);
     };
     for (const [i, step] of plan.steps.entries()) {
-      const w = cfg.offers[i]!;
+      const w = view[i]!;
       const t = tokenOf(w.symbol)!;
       const k = mine[i];
       const key = `post:${i}:${describeOffer(w)}`;
@@ -1575,8 +2471,9 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
         continue;
       }
       if (step.do === 'none') {
-        // Too little, or a balance that could not be read: tried again after SHORT_AGAIN_MS, not at every sync.
-        note(key, `Not listing ${describeOffer(w, usdc)} now: ${step.why}.`);
+        // Too little, or a balance that could not be read: tried again after SHORT_AGAIN_MS, not at every sync. (An entry
+        // that cannot be listed at its price now: that reason, whatever else the plan saw.)
+        note(key, `Not listing ${describeOffer(w, usdc)} now: ${blocked[i] ?? step.why}.`);
         continue;
       }
       if (step.do === 'wait') {
@@ -1630,12 +2527,13 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
         continue;
       }
       try {
-        const rec = await kit.postOffer({ ...step.offer, acceptOnTheirOwn: cfg.acceptOnTheirOwn });
+        const rec = await kit.postOffer({ ...bareOffer(step.offer), acceptOnTheirOwn: cfg.acceptOnTheirOwn });
         notes.delete(key);
         if (step.do === 'relist') did.again++;
         else did.listed++;
         atItsTotal(w, step);
-        say(`Listed offer #${rec.id}: ${describeOffer(step.offer, usdc)}${underTotal(w, step.offer, usdc)}.`);
+        if (w.track) trackedBy.set(rec.id, i);
+        say(`Listed offer #${rec.id}: ${describeOffer(step.offer, usdc)}${underTotal(w, step.offer, usdc)}${w.track ? `, at ${step.offer.price} ${usdc} now` : ''}.`);
       } catch (e) {
         // It is listed at a later sync, as any entry without a listing. A lost answer: the offer may exist, so this
         // look sends nothing more and the entry is held (in this run's memory; a new session tries at its start, as
@@ -1656,8 +2554,9 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       if (waits.has(i)) waited.set(i, (waited.get(i) ?? 0) + 1);
       else if (look[i]) waited.delete(i);
     }
-    const none = plan.steps.map((step, i) => (step.do === 'none' ? String(i) : '')).join(',');
-    shortOf = onlyShort && plan.steps.some((step) => step.do === 'none') ? none : '';
+    // An entry that cannot be listed at its price now is not short of anything: it never holds the next look back.
+    const none = plan.steps.map((step, i) => (step.do === 'none' && blocked[i] === null ? String(i) : '')).join(',');
+    shortOf = onlyShort && plan.steps.some((step, i) => step.do === 'none' && blocked[i] === null) ? none : '';
     shortUntil = shortOf ? now() + SHORT_AGAIN_MS : 0;
     if (full) {
       lookedAt = now();
@@ -1716,6 +2615,38 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     return all;
   };
 
+  /** Once a stop has cancelled every offer: the host's status of the entries that track a price says so (none listed, none priced). A save that fails changes nothing. */
+  const stoppedStatus = async (): Promise<void> => {
+    if (!session?.tracked) return;
+    const entries: TrackedStatus['entries'] = cfg.offers.filter((w) => w.track).map((w) => ({ offer: describeOffer(w, usdc), price: null, listed: null, why: 'the bot stops: its offers are cancelled' }));
+    try {
+      await session.tracked.save({ at: now(), entries });
+    } catch {
+      // The status only.
+    }
+  };
+
+  /**
+   * Before run() starts, with an entry that tracks a price (run() then starts
+   * before the first sync): each open offer that no entry of the config is, by
+   * its terms (offerFits, as the syncs match them), is cancelled, as a sync
+   * would cancel it; one that some entry is (a second offer of one entry, say)
+   * is left to the sync. A cancel that fails is the sync's to try again, and
+   * the accept guard holds the takes on such an offer meanwhile.
+   */
+  const cancelUnlisted = async (): Promise<void> => {
+    for (const k of (await kit.store.listOffers()).filter((o) => o.closedAt == null)) {
+      if (halted()) return;
+      if (cfg.offers.some((w) => fitsEntry(k, w))) continue;
+      try {
+        await kit.cancelOffer(k.id);
+        say(`Offer #${k.id} cancelled: the config no longer lists it.`);
+      } catch (e) {
+        note(`cancel:${k.id}`, `Offer #${k.id}, which the config no longer lists, could not be cancelled yet (${explain(e)}).`);
+      }
+    }
+  };
+
   const runTake = async (t: TakeOrder, i: number): Promise<void> => {
     const tok = tokenOf(t.symbol)!;
     const key = `take:${i}`;
@@ -1754,22 +2685,26 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
   let failure: unknown = null;
   let running: Promise<void> | null = null;
   try {
-    // As section 6.7 orders it: the offers first, then run(). With sizeFromBalances the first sync comes right after
-    // run() has started instead: a look reads both chains and asks the board about every offer, and the trades that
-    // are running, with their takes to answer and their locks to send, do not wait behind that.
+    // As section 6.7 orders it: the offers first, then run(). With sizeFromBalances, or with an entry that tracks a
+    // price, the first sync comes right after run() has started instead: a look reads both chains and asks the board
+    // about every offer, a price step reads the price sources, and the trades that are running, with their takes to
+    // answer and their locks to send, do not wait behind that. With an entry that tracks a price, the offers no entry
+    // lists are cancelled before run() starts (that needs no price), and the accept guard holds the takes on an offer
+    // that tracks a price until it has a price now that fits them.
     const sync = sizing ? syncSized : syncOffers;
     if (sizing) {
       const at = session?.sized ? await session.sized.load() : null;
       sizedAt = typeof at === 'number' && Number.isFinite(at) ? at : null;
       if (!session && !stopping) say(`${sizingWords(cfg, usdc)}.`);
-    } else {
+    } else if (!tracking) {
       await sync();
     }
-    running = kit.run(botPolicy(cfg, () => stopping), runCtl.signal).catch((e) => { failure = e; }).finally(() => {
+    if (tracking && !stopping) await cancelUnlisted();
+    running = kit.run(botPolicy(cfg, () => stopping, tracking ? guard : undefined), runCtl.signal).catch((e) => { failure = e; }).finally(() => {
       runCtl.abort();
       wakeUp();
     });
-    let nextSync = sizing ? now() : now() + SYNC_EVERY_MS;
+    let nextSync = sizing || tracking ? now() : now() + SYNC_EVERY_MS;
     let nextNote = 0;
     let cancelled = false;
     // When each order is next due: kept by a host across its sessions, so a session's start does not take early.
@@ -1779,7 +2714,10 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       /** The orders that are due and held back in this pass: they stay due, and the loop looks at them again a tick later. */
       const heldBack = new Set<number>();
       if (stopping) {
-        if (!cancelled) cancelled = await cancelAll();
+        if (!cancelled) {
+          cancelled = await cancelAll();
+          if (cancelled && tracking) await stoppedStatus();
+        }
         const open = (await kit.store.listTrades()).filter((t) => !t.endedAt);
         if (cancelled && open.length === 0) {
           finished = true;
@@ -1793,6 +2731,8 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
           say(`Waiting for ${open.length} running trade(s) to finish: ${named}${open.length > 8 ? ', and more' : ''}. Ctrl-C again exits now; the next start resumes them.`);
         }
       } else {
+        // The price step: before each sync, and sooner when a take waits for a fresh price of an exchange.
+        if (tracking && (now() >= nextSync || (forceWanted.size > 0 && now() >= steppedAt + FORCE_GAP_MS))) await priceStep();
         if (now() >= nextSync) {
           await sync();
           nextSync = now() + SYNC_EVERY_MS;
@@ -1821,7 +2761,7 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       if (runCtl.signal.aborted) break;
       // An order held back is still due, so its time is in the past: it must not make this a wait of 0 on every turn.
       // run() settles the take it waits for, and has to be let run.
-      const next = Math.min(nextSync, ...due.filter((_, i) => !heldBack.has(i)));
+      const next = Math.min(nextSync, ...due.filter((_, i) => !heldBack.has(i)), forceWanted.size > 0 ? steppedAt + FORCE_GAP_MS : Number.POSITIVE_INFINITY);
       const soonest = stopping ? TICK_MS : next - now();
       await nap(Math.max(NAP_MIN_MS, Math.min(TICK_MS, soonest)));
     }
@@ -1888,7 +2828,8 @@ export function guardProcess(p: GuardableProcess = process): void {
 
 export async function mainOf(role: Role): Promise<void> {
   guardProcess();
-  const code = await runBot({ role });
+  // The one place that hands the price reader a real fetch: the process's own (NODE_USE_ENV_PROXY=1 applies to it too).
+  const code = await runBot({ role, priceFetch: (input, init) => globalThis.fetch(input, init) });
   process.exitCode = code;
   // Exit even when a transport keeps a socket open after the kit closed.
   setTimeout(() => process.exit(code), 2_000).unref();

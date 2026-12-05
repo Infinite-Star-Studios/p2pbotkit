@@ -1142,6 +1142,16 @@ class FakeKit {
     o.closedAt = this.clock();
   }
 
+  /** A fixed price for a kept offer: recorded, and joined to its price history, as the kit's BoardSession.reprice does. */
+  async repriceOffer(id: number, change: { price: string }): Promise<void> {
+    this.#call('repriceOffer', { id, ...change });
+    const o = this.offers.find((x) => x.id === id);
+    assert.ok(o, `reprice of an offer the kit does not keep (#${id})`);
+    const price = usdcToRaw(change.price).toString();
+    o.price = price;
+    o.priceHistory = [...o.priceHistory, { price, at: this.clock() }];
+  }
+
   async buyUpTo(o: unknown): Promise<LocalTrade[]> {
     this.#call('buyUpTo', o);
     return [];
@@ -1652,7 +1662,7 @@ describe('the runner (seller-bot.ts) on a fake kit', () => {
     await writeFile(join(d, 'bad.json'), JSON.stringify({ network: 'devnet', keys: { pha: 'a', base: 'b' }, dataDir: 'd', offers: [{ symbol: 'TAZ', total: '30', min: '1', max: '5' }] }));
     const r3 = await onFakeKit('seller', kit, vt, ['--config', join(d, 'bad.json')]);
     assert.equal(await r3.p, 1);
-    assert.match(r3.out.lines.join('\n'), /has a "price" or a "follow", exactly one/);
+    assert.match(r3.out.lines.join('\n'), /has a "price", a "follow" or a "track", exactly one/);
     assert.equal(kit.calls.length, 0, 'the kit was never used');
     assert.equal(r1.opts(), null);
   });
@@ -1690,7 +1700,7 @@ describe('the runner in sessions (a host such as a Cloudflare Durable Object: cl
       assert.throws(() => parseHostedConfig({ ...raw, [k]: 'x' }, { apiKey: false }), (e: Error & { code?: string }) => e.code === 'BAD_CONFIG' && e.message.includes(`"${k}", which names a file on a machine`));
     }
     assert.throws(() => parseHostedConfig({ ...raw, extra: 1 }, { apiKey: false }), (e: Error) => /unknown key "extra"/.test(e.message) && !/dataDir|keys|apiKeyFile/.test(e.message));
-    assert.throws(() => parseHostedConfig({ ...raw, offers: [{ symbol: 'TAZ', total: '30', min: '1', max: '5' }] }, { apiKey: false }), /has a "price" or a "follow", exactly one/);
+    assert.throws(() => parseHostedConfig({ ...raw, offers: [{ symbol: 'TAZ', total: '30', min: '1', max: '5' }] }, { apiKey: false }), /has a "price", a "follow" or a "track", exactly one/);
     assert.throws(() => parseHostedConfig([], { apiKey: false }), /a JSON object/);
     const instant = { network: 'devnet', offers: [{ symbol: 'TAZ', total: '5', min: '1', max: '5', price: '1.08', mode: 'instant' }] };
     assert.throws(() => parseHostedConfig(instant, { apiKey: false, apiKeyName: 'the secret SELLER_API_KEY' }), /offers\[0\]\.mode "instant" needs an API key the owner flagged for instant offers: set the secret SELLER_API_KEY/);

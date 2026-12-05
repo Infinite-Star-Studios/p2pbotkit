@@ -6,9 +6,13 @@
  * never commit it. bots.example.json is the template.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { loadBots } from '../src/fleet.js';
-import { describeOffer, sizingWords } from '../../examples/seller-bot.js';
+import { loadBots, PRICE_KEY_SECRETS } from '../src/fleet.js';
+// The runner's own helpers: the lowest price a tracked bid lists at, and the sources a config's entries read, are
+// the very ones its dry run and its sessions use.
+import { describeOffer, sizingWords, plainAmount, lowestListed, trackedSources } from '../../examples/seller-bot.js';
+import { KEYED_SOURCES, type PriceKeys } from '../../examples/soul-price.js';
 import { P2P_CONFIG } from '../../src/index.js';
+import { USDC_DECIMALS } from '../../src/pins.js';
 
 /** The largest value a Worker secret holds (5 KB). */
 export const SECRET_MAX_BYTES = 5_000;
@@ -21,7 +25,12 @@ export interface BotsFile {
   minified: string | null;
 }
 
-/** Read and check bots.json: each bot's config as the Worker checks it, its offers in words, and the secrets it needs. */
+/**
+ * Read and check bots.json: each bot's config as the Worker checks it, its
+ * offers in words (a bid that tracks a price with the lowest price it lists
+ * at), and the secrets it needs (with the Worker-wide keys of the price
+ * sources it tracks, which are optional).
+ */
 export function readBotsFile(file: string): BotsFile {
   if (!existsSync(file)) {
     return { ok: false, minified: null, lines: [`${file} is missing. Make it from the template, then add your bots' offers: cp bots.example.json bots.json`] };
@@ -50,11 +59,21 @@ export function readBotsFile(file: string): BotsFile {
     const sized = b.cfg.sizeFromBalances === true;
     if (sized) lines.push(`  ${sizingWords(b.cfg, usdc).replace(/^S/, 's')}`);
     else if (b.cfg.sizeEveryS !== null || Object.keys(b.cfg.holdBack).length > 0) lines.push('  sizeEveryS and holdBack do nothing here: sizeFromBalances is not true');
-    for (const w of b.cfg.offers) lines.push(`  ${sized ? 'lists at most' : 'keeps listed'}: ${describeOffer(w, usdc)}`);
+    const least = plainAmount(P2P_CONFIG[b.cfg.network].base.usdcMin, USDC_DECIMALS);
+    for (const w of b.cfg.offers) {
+      lines.push(`  ${sized ? 'lists at most' : 'keeps listed'}: ${describeOffer(w, usdc)}`);
+      // A bid that tracks a price pays less as SOUL falls: under this price its smallest trade is worth too little to list.
+      if (w.track && w.side === 'buy') {
+        lines.push(`    as a bid it lists down to ${plainAmount(lowestListed(b.cfg.network, w), USDC_DECIMALS)} ${usdc}: at a lower price its smallest trade (${w.min} ${w.symbol}) is worth under ${least} ${usdc}, the least one trade may be, and it is not listed then`);
+      }
+    }
     for (const t of b.cfg.take) lines.push(`  every ${t.everyS} s: ${t.side} up to ${t.amount} ${t.symbol} at ${t.side === 'buy' ? 'most' : 'least'} ${t.limit} ${usdc}`);
     if (b.cfg.network === 'mainnet' && !b.cfg.baseRpc) lines.push('  baseRpc: none; on mainnet give it a Base RPC of your own (Cloudflare\'s addresses are shared, and the public RPC limits each address)');
     const apiKey = b.cfg.offers.some((w) => w.mode === 'instant') ? `${b.prefix}_API_KEY (needed: it lists an instant offer)` : `${b.prefix}_API_KEY (recommended)`;
-    lines.push(`  secrets: ${b.prefix}_PHA_KEY, ${b.prefix}_BASE_KEY; ${apiKey}; ${b.prefix}_STORE_KEY (optional)`);
+    // The keys of the price sources it tracks that take one: secrets of the whole Worker, one each, which every bot shares.
+    const priceKeys = trackedSources(b.cfg.offers).filter((s) => KEYED_SOURCES.has(s)).map((s) => PRICE_KEY_SECRETS[s as keyof PriceKeys]);
+    const shared = priceKeys.length ? `; ${priceKeys.join(' and ')} (optional, ${priceKeys.length > 1 ? 'one each' : 'one'} for the whole Worker)` : '';
+    lines.push(`  secrets: ${b.prefix}_PHA_KEY, ${b.prefix}_BASE_KEY; ${apiKey}; ${b.prefix}_STORE_KEY (optional)${shared}`);
   }
   const minified = JSON.stringify(raw);
   const size = Buffer.byteLength(minified, 'utf8');

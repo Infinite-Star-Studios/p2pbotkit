@@ -53,6 +53,28 @@
  * `cfg:<name>`), cancelling its offers and finishing its trades; then it
  * needs a new start, with its dry run and, on mainnet, its yes.
  *
+ * Offers that track SOUL's price (an entry's `track`, examples/soul-price.ts).
+ * The fleet has one PriceReader, this instance's own (never the module's),
+ * made at its first use: every bot's sessions, its dry runs and status share
+ * it, so each price source is read once per its pace for the whole fleet,
+ * however many bots track it. It reads through the host's fetch alone (a
+ * host without one reads no price), with the Worker-wide keys
+ * COINMARKETCAP_KEY and COINGECKO_KEY when they are set: optional, never
+ * part of a bot's secrets, never in a line. What it reads is kept in the
+ * object's storage (kv `feed`), so the next session, and the object after a
+ * cut, carry on from it: no source is read before its time (save one that
+ * takes a key, at a new instance: with a key set now, when its last read
+ * sent none or was refused, so a key just set is tried without a wait; with
+ * none set now, when its last read sent one, so a source whose key was
+ * deleted is read without it at once), and a failure already said is not
+ * said again at every session.
+ * What a read says of a source goes to the lines of every bot that reads
+ * that source. A dry run reads the sources that are due, and shows the
+ * others as the feed keeps them, with their times.
+ * Each price step leaves the state of the bot's tracked entries in kv
+ * `track:<name>`, for status (a stop leaves them with no price and no
+ * offer, once its offers are cancelled).
+ *
  * The control calls (worker.ts serves them, behind the control token):
  *   status, logs     what each bot is doing, and its latest lines
  *   dryRun           what a bot would list and take; sends nothing (a stopped bot only)
@@ -65,9 +87,13 @@
 import { P2P_CONFIG, SqlBackend, networkProblem, tokenOf, newSignGuards, type HostedKitOptions, type SqlDatabase } from '../../src/index.js';
 import { redact } from '../../src/redact.js';
 import {
-  parseHostedConfig, trade, printPreflight, dryRunRest, readOnlyTransports, explain, describeOffer, plainAmount, SESSION_PAUSED, SIZE_EVERY_S,
-  type BotKit, type HostedBotConfig, type SignalSource
+  parseHostedConfig, trade, printPreflight, dryRunRest, readOnlyTransports, explain, describeOffer, plainAmount, trackedSources, usdText, SESSION_PAUSED, SIZE_EVERY_S,
+  type BotKit, type HostedBotConfig, type SignalSource, type TrackedStatus
 } from '../../examples/seller-bot.js';
+import {
+  PriceReader, KEYED_SOURCES, SAY_AGAIN_MS,
+  type FailKind, type FeedState, type FeedStore, type PriceKeys, type TrackSource
+} from '../../examples/soul-price.js';
 
 // ── Timing ───────────────────────────────────────────────────────────────────
 
@@ -166,7 +192,10 @@ export interface FleetHost {
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
   /** Every line, for the platform's logs (console.log). */
   print(line: string): void;
-  /** The fetch of every request a kit sends (the board, both chains): worker.ts gives one that never follows a redirect (fetch.ts). */
+  /**
+   * The fetch of every request a kit sends (the board, both chains), and of the fleet's reads of SOUL's price:
+   * worker.ts gives one that never follows a redirect (fetch.ts). Without one, no price is read at all.
+   */
   readonly fetch?: typeof fetch;
   /** For tests only: shorter sessions and waits (the defaults are the constants above). */
   readonly timing?: Partial<FleetTiming>;
@@ -319,6 +348,60 @@ interface Sized { of: string; at: number; lookedAt: number; said: string }
 /** What a kept look was made for: the offers and what is held back. Another value, and the next session looks at once. */
 const sizedOf = (cfg: HostedBotConfig): string => JSON.stringify([cfg.offers, cfg.holdBack ?? {}]);
 
+/** A time in ms as ISO text, or null when it is not one. */
+const isoOf = (ms: unknown): string | null => (typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+
+/** The fleet's feed of SOUL's price in the object's storage (kv `feed`): what its one PriceReader keeps of each source, for all of its bots. */
+const FEED = 'feed';
+
+/**
+ * The Worker-wide secrets of the price sources that take a key: one key per
+ * source for the whole fleet, whatever the number of bots that read it.
+ * Optional; never a bot's own secret (a start never waits for one).
+ */
+export const PRICE_KEY_SECRETS: Readonly<Record<keyof PriceKeys, string>> = Object.freeze({ coinmarketcap: 'COINMARKETCAP_KEY', coingecko: 'COINGECKO_KEY' });
+
+/** Whether a config has an entry that tracks SOUL's price (`track`). */
+export const tracksPrice = (cfg: Pick<HostedBotConfig, 'offers'>): boolean => cfg.offers.some((w) => w.track !== undefined);
+
+/** What a kept price step was made for: the offers. Another value, and status shows none until the next session's first step. */
+const trackedOf = (cfg: HostedBotConfig): string => JSON.stringify(cfg.offers);
+
+/** What the object keeps of a bot's last price step (kv `track:<name>`): `of` is the config it was made for (trackedOf). */
+interface Tracked { of: string; at: number; entries: TrackedStatus['entries'] }
+
+/** One price source of a bot, for status: its key, its last reading, its failure, and its next read. */
+export interface PricingSource {
+  name: TrackSource;
+  /** 'set': the Worker's secret holds a key for it; 'none': it takes one, and none is set; 'n/a': it takes none. */
+  key: 'set' | 'none' | 'n/a';
+  /**
+   * Whether its last read, good or failed, sent a key (never the key): with `key` 'set' and this false, the key set
+   * now has not been sent yet; with `key` 'none' and this true, the key it sent is set no more (its next look reads
+   * it without one). One fact, whichever key: after a key is put in place of another, true names the old key's read
+   * until the new one is first sent. False before its first read, and for a source that takes none.
+   */
+  lastWithKey: boolean;
+  /** Its last good reading, USD per SOUL (8 decimals), or null before the first. */
+  usd: string | null;
+  /** That reading's time (ISO): an aggregator's own time, or the read time when its own is ahead of the clock; an exchange's read time; or null. */
+  at: string | null;
+  /** Why its last read gave no fresh price, and since when (ISO); null while it reads well. */
+  failing: { kind: FailKind; since: string } | null;
+  /**
+   * When it is read next (ISO), never before now (a source that is due is read at its bot's next look): null unless
+   * the bot runs, as a stopped bot reads nothing.
+   */
+  nextAt: string | null;
+}
+
+/** A bot's prices, for status: its sources as the fleet's feed keeps them, and its last price step (null: none kept for its config now). */
+export interface Pricing {
+  usdc: string;
+  sources: PricingSource[];
+  tracked: { at: string; entries: TrackedStatus['entries'] } | null;
+}
+
 /** A bot with a config to run. */
 type Runnable = BotDef & { cfg: HostedBotConfig };
 
@@ -345,6 +428,14 @@ export class Fleet {
    * object reset in place keeps its modules, and a flow that was cut off with it never removes its mark.
    */
   readonly #signGuards = newSignGuards();
+  /**
+   * The one reader of SOUL's price for every bot of this instance (#prices), made at its first use. This instance's
+   * own, as the marks are: an object reset in place keeps its modules, and must not keep a look that was cut off.
+   */
+  #reader: PriceReader | null = null;
+  /** Whether the price feed's last write to the object's storage failed, and when such a failure was last said. */
+  #feedFailing = false;
+  #feedSaidAt = Number.NEGATIVE_INFINITY;
 
   constructor(host: FleetHost, bots: Bots) {
     this.#host = host;
@@ -518,9 +609,151 @@ export class Fleet {
   #sizing(name: string, cfg: HostedBotConfig): { everyS: number; lastLookAt: string | null; nextLookAt: string | null; lastLook: string | null } {
     const everyS = cfg.sizeEveryS ?? SIZE_EVERY_S;
     const v = this.#host.kv.get(`size:${name}`) as Sized | undefined;
-    const iso = (ms: unknown): string | null => (typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : null);
-    if (!v || v.of !== sizedOf(cfg) || iso(v.at) === null) return { everyS, lastLookAt: null, nextLookAt: null, lastLook: null };
-    return { everyS, lastLookAt: iso(v.lookedAt), nextLookAt: iso(v.at + everyS * 1000), lastLook: typeof v.said === 'string' && v.said ? v.said : null };
+    if (!v || v.of !== sizedOf(cfg) || isoOf(v.at) === null) return { everyS, lastLookAt: null, nextLookAt: null, lastLook: null };
+    return { everyS, lastLookAt: isoOf(v.lookedAt), nextLookAt: isoOf(v.at + everyS * 1000), lastLook: typeof v.said === 'string' && v.said ? v.said : null };
+  }
+
+  // ── SOUL's price (`track`) ───────────────────────────────────────────────
+
+  /**
+   * The fleet's one reader of SOUL's price, made at its first use: it reads
+   * through the host's fetch alone (none: it reads nothing, and never falls
+   * back on another), with the Worker-wide keys, trimmed (an empty one is
+   * none), and keeps what it reads in the object's storage (kv `feed`). What
+   * a read says of its source (a failure, the source read again) goes to
+   * every bot whose entries read that source, whichever bot's look (or dry
+   * run) made the read: the feed is theirs alike, and says each thing once.
+   */
+  #prices(): PriceReader {
+    if (this.#reader) return this.#reader;
+    const keys: PriceKeys = {};
+    for (const [s, name] of Object.entries(PRICE_KEY_SECRETS) as Array<[keyof PriceKeys, string]>) {
+      const key = secret(this.#host.env, name)?.trim();
+      if (key) keys[s] = key;
+    }
+    this.#reader = new PriceReader({
+      ...(this.#host.fetch ? { fetch: this.#host.fetch } : {}), keys, now: () => this.#host.now(), store: this.#feedStore(keys),
+      onLine: (s, line) => this.#sayTo(this.#trackersOf(s), line)
+    });
+    return this.#reader;
+  }
+
+  /**
+   * Where the reader keeps the feed: kv `feed`. A write that fails changes
+   * nothing for the bots (the reader keeps its state in memory, and its next
+   * write tries again); it is said to the bots that track a price as it
+   * starts to fail, at most once an hour.
+   *
+   * A key may be new to the feed, or gone from it: setting or deleting a
+   * secret deploys the Worker anew, and so makes the instance whose reader
+   * loads it. A source that takes a key, with one set now, is due at once (at
+   * the next look, rather than once its pace or the wait its failures set is
+   * over) when its last read was made without a key, or was refused: a key
+   * just set, or one put in place of a key that was refused, is tried without
+   * a wait. A source whose last read was made with a key, and was not refused,
+   * keeps its pace or its wait (rate limited: that key's quota used up, say),
+   * whatever makes the new instance (an eviction, a restart, a deploy). A
+   * source with no key set now is due at once when its last read sent one
+   * (its key deleted): its next look reads it once without a key, rather than
+   * after the wait that key's failures set; one whose last read sent none
+   * keeps its pace or its wait. The rest of its state stays, so a failure the
+   * same as before is not said again. Nothing that comes from a key is kept:
+   * only whether a read sent one.
+   */
+  #feedStore(keys: PriceKeys): FeedStore {
+    return {
+      load: () => {
+        const v = this.#host.kv.get(FEED) as FeedState | undefined;
+        if (!v || typeof v !== 'object' || !v.sources || typeof v.sources !== 'object') return v ?? null;
+        const sources = { ...v.sources };
+        const now = this.#host.now();
+        for (const s of KEYED_SOURCES) {
+          const st = sources[s];
+          if (!st || typeof st !== 'object') continue;
+          const sent = st.keyed === true;
+          if (keys[s as keyof PriceKeys]) {
+            const refused = !!st.failing && typeof st.failing === 'object' && st.failing.kind === 'refused';
+            if (!sent || refused) sources[s] = { ...st, nextAt: now };
+          } else if (sent) {
+            // Its key deleted: one read without a key at the next look (that read sends none, so a later instance keeps its pace).
+            sources[s] = { ...st, nextAt: now };
+          }
+        }
+        return { ...v, sources };
+      },
+      save: (s) => {
+        try {
+          this.#host.kv.put(FEED, s);
+          this.#feedFailing = false;
+        } catch (e) {
+          const now = this.#host.now();
+          const say = !this.#feedFailing && now - this.#feedSaidAt >= SAY_AGAIN_MS;
+          this.#feedFailing = true;
+          if (!say) return;
+          this.#feedSaidAt = now;
+          this.#sayTo(this.#trackers(), `The SOUL price feed could not be kept in the object's storage (${explain(e)}): what it read stays in memory here, and its next write tries again.`);
+        }
+      }
+    };
+  }
+
+  /** The bots of bots.json with an entry that tracks a price. */
+  #trackers(): string[] {
+    return [...this.#defs.values()].filter((d) => !d.orphan && d.cfg && tracksPrice(d.cfg)).map((d) => d.name);
+  }
+
+  /** The bots of bots.json with an entry that reads price source `s`. */
+  #trackersOf(s: TrackSource): string[] {
+    return [...this.#defs.values()].filter((d) => !d.orphan && d.cfg && trackedSources(d.cfg.offers).includes(s)).map((d) => d.name);
+  }
+
+  /** Where each price step of the bot's session leaves its tracked entries' state (kv `track:<name>`, for status); a write that fails changes nothing. */
+  #tracked(def: Runnable): { save(s: TrackedStatus): void } {
+    const key = `track:${def.name}`;
+    const of = trackedOf(def.cfg);
+    return {
+      save: (s: TrackedStatus): void => {
+        try {
+          this.#host.kv.put(key, { of, at: s.at, entries: s.entries } satisfies Tracked);
+        } catch {
+          // Status only: the next price step writes it again.
+        }
+      }
+    };
+  }
+
+  /** Forget the bot's last price step: it tracks no price now. */
+  #untracked(name: string): void {
+    if (this.#host.kv.get(`track:${name}`) !== undefined) this.#host.kv.delete(`track:${name}`);
+  }
+
+  /**
+   * For status: each source the bot's entries track, as the fleet's feed
+   * keeps it, with whether its key is set (never the key) and whether its
+   * last read sent one, and the bot's last price step for the config deployed
+   * now. The next read is named only for a bot that runs (a stopped one reads
+   * nothing), and never before now: a source that is due is read at the bot's
+   * next look.
+   */
+  #pricing(name: string, cfg: HostedBotConfig, running: boolean): Pricing {
+    const reader = this.#prices();
+    const now = this.#host.now();
+    const sources = trackedSources(cfg.offers).map((s): PricingSource => {
+      const st = reader.state(s);
+      return {
+        name: s,
+        key: KEYED_SOURCES.has(s) ? (reader.keyed(s) ? 'set' : 'none') : 'n/a',
+        lastWithKey: st?.keyed === true,
+        usd: st?.usd ? usdText(BigInt(st.usd)) : null,
+        at: isoOf(st?.at),
+        failing: st?.failing ? { kind: st.failing.kind, since: isoOf(st.failing.since) ?? '' } : null,
+        nextAt: running && st ? isoOf(Math.max(st.nextAt, now)) : null
+      };
+    });
+    const v = this.#host.kv.get(`track:${name}`) as Tracked | undefined;
+    const at = isoOf(v?.at);
+    const tracked = v && v.of === trackedOf(cfg) && at !== null && Array.isArray(v.entries) ? { at, entries: v.entries } : null;
+    return { usdc: usdcOf(cfg), sources, tracked };
   }
 
   // ── Sessions ─────────────────────────────────────────────────────────────
@@ -550,11 +783,20 @@ export class Fleet {
       // it on looks at once. (An orphan only stops; a config the object kept before this option has no such key.)
       const sizing = !def.orphan && def.cfg.sizeFromBalances === true;
       if (!sizing) this.#unsized(name);
+      // An entry that tracks SOUL's price: the fleet's one reader (each source is read once per its pace for every bot),
+      // and the state each price step leaves, for status. A bot that tracks nothing keeps no such state.
+      const tracks = tracksPrice(def.cfg);
+      const tracking = tracks && !def.orphan;
+      if (!tracking) this.#untracked(name);
       kit = await this.#host.makeKit(this.#kitOptions(def, { mainnet: st.mainnet === true, log: this.#kitLog(name) }));
       const code = await trade(kit, def.cfg, {
         say, usdc: usdcOf(def.cfg), now: () => this.#host.now(), sleep: (ms, signal) => this.#host.sleep(ms, signal), signals: live.signals,
+        ...(tracks ? { prices: this.#prices() } : {}),
         // The mode is read as trade() starts: a stop asked while the kit was being built is not lost.
-        session: { until: end.signal, stopping: this.#state(name).mode === 'stopping', takeDue: this.#takeDue(def), ...(sizing ? { sized: this.#sized(def) } : {}) }
+        session: {
+          until: end.signal, stopping: this.#state(name).mode === 'stopping', takeDue: this.#takeDue(def),
+          ...(sizing ? { sized: this.#sized(def) } : {}), ...(tracking ? { tracked: this.#tracked(def) } : {})
+        }
       });
       await this.#snapshot(name, kit);
       const now = this.#host.now();
@@ -789,6 +1031,8 @@ export class Fleet {
         offers: d.cfg ? d.cfg.offers.map((w) => `${d.cfg!.sizeFromBalances === true ? 'at most ' : ''}${describeOffer(w, usdcOf(d.cfg!))}`) : [],
         // The next look is named only for a bot that runs: a stopped one has no session, and a start looks at once.
         ...(d.cfg?.sizeFromBalances === true && !d.orphan ? { sizing: { ...this.#sizing(d.name, d.cfg), ...(st.mode === 'running' ? {} : { nextLookAt: null }) } } : {}),
+        // An entry that tracks SOUL's price: its sources as the fleet's feed keeps them, and its last price step.
+        ...(d.cfg && !d.orphan && tracksPrice(d.cfg) ? { pricing: this.#pricing(d.name, d.cfg, st.mode === 'running') } : {}),
         ...(snap ? {
           address: snap.address, openOffers: snap.openOffers, listedOffers: snap.listed, runningTrades: snap.trades,
           seenAt: new Date(snap.at).toISOString()
@@ -842,7 +1086,10 @@ export class Fleet {
       const code = await this.#withKit(def, { mainnet: def.cfg.network === 'mainnet', internals: guard.internals, log: kitLog }, async (kit) => {
         const report = await kit.preflight();
         const blocking = printPreflight(report, def.cfg, say);
-        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused });
+        // An entry that tracks SOUL's price: one look through the fleet's own reader (GETs of the price sources only). It
+        // reads the sources that are due, from here, and shows the others as the feed keeps them, with their times; the
+        // first session after a start reads none again early.
+        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused, ...(tracksPrice(def.cfg) ? { prices: this.#prices() } : {}) });
       });
       return reply(200, { name, wouldStart: code === 0, lines });
     } catch (e) {

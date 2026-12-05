@@ -1,7 +1,8 @@
 /**
  * The control API (src/http.ts): every call needs the control token (none
  * set: every call refused), the routes reach the fleet's calls, a start's
- * mainnet yes is only {"mainnet": true}, and ?text answers in lines.
+ * mainnet yes is only {"mainnet": true}, and ?text answers in lines (with
+ * the prices of a bot whose entries track SOUL's price).
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +11,11 @@ import type { Reply } from '../src/fleet.js';
 
 const TOKEN = 'k'.repeat(TOKEN_MIN);
 
-function fake(o: { sized?: boolean } = {}): FleetApi & { calls: Array<[string, ...unknown[]]> } {
+/** A sell and a bid that track SOUL's price, in words (describeOffer). */
+const TRACKED_SELL = 'sell 200000 SOUL (1000 to 50000 per trade) tracking the average of SOUL on coinmarketcap, coingecko, kucoin and gate +4%, never below 0.0025 USDC';
+const TRACKED_BID = 'buy 200000 SOUL (1000 to 50000 per trade) tracking SOUL on kucoin -3%, never above 0.0032 USDC';
+
+function fake(o: { sized?: boolean; tracked?: boolean } = {}): FleetApi & { calls: Array<[string, ...unknown[]]> } {
   const calls: Array<[string, ...unknown[]]> = [];
   const ok = (body: Record<string, unknown> = {}): Reply => ({ status: 200, body: { ok: true, ...body } });
   return {
@@ -22,7 +27,38 @@ function fake(o: { sized?: boolean } = {}): FleetApi & { calls: Array<[string, .
       const looked = { everyS: 3600, lastLookAt: '2026-11-18T01:00:00.000Z', nextLookAt: '2026-11-18T02:00:00.000Z', lastLook: 'Sized the offers from the balances: 1 listed again. The next look is in 3600 s.' };
       const fresh = { ...market, name: 'new', sizing: { everyS: 600, lastLookAt: null, nextLookAt: null, lastLook: null } };
       const halted = { ...market, name: 'halted', mode: 'stopped', sizing: { ...looked, nextLookAt: null } };
-      return ok({ bots: o.sized ? [market, { ...market, name: 'sized', listedOffers: ['#6 buy 163.28 C', '#7 sell 9852.5 C'], sizing: looked }, fresh, halted] : [market] });
+      // Bots whose entries track SOUL's price: one with each kind of source, and one with no price step kept yet.
+      const pricing = {
+        usdc: 'USDC',
+        sources: [
+          { name: 'coinmarketcap', key: 'set', lastWithKey: true, usd: '0.00289456', at: '2026-12-05T13:44:03.000Z', failing: null, nextAt: '2026-12-05T13:50:13.000Z' },
+          { name: 'coingecko', key: 'none', lastWithKey: false, usd: '0.00286184', at: '2026-12-05T13:25:06.000Z', failing: { kind: 'rate_limited', since: '2026-12-05T13:30:13.000Z' }, nextAt: '2026-12-05T14:10:13.000Z' },
+          { name: 'kucoin', key: 'n/a', lastWithKey: false, usd: '0.00286', at: '2026-12-05T13:45:13.000Z', failing: null, nextAt: '2026-12-05T13:46:13.000Z' },
+          { name: 'gate', key: 'n/a', lastWithKey: false, usd: null, at: null, failing: null, nextAt: null }
+        ],
+        tracked: {
+          at: '2026-12-05T13:45:14.000Z',
+          entries: [
+            { offer: TRACKED_SELL, price: '0.002975', listed: { id: 4, price: '0.002975' }, why: null },
+            { offer: TRACKED_BID, price: null, listed: null, why: 'no fresh SOUL price from kucoin (no answer)' }
+          ]
+        }
+      };
+      const priced = { ...market, name: 'soul', listedOffers: ['#4 sell 200000 SOUL'], pricing };
+      // Its CoinGecko key was set after its last read, which was made without one (a key set, not sent yet).
+      const unpriced = {
+        ...market, name: 'soul-new', mode: 'stopped',
+        pricing: {
+          usdc: 'USDC',
+          sources: [
+            { name: 'coingecko', key: 'set', lastWithKey: false, usd: '0.00286184', at: '2026-12-05T13:25:06.000Z', failing: null, nextAt: null },
+            { name: 'kucoin', key: 'n/a', lastWithKey: false, usd: null, at: null, failing: null, nextAt: null }
+          ],
+          tracked: null
+        }
+      };
+      const bots = o.sized ? [market, { ...market, name: 'sized', listedOffers: ['#6 buy 163.28 C', '#7 sell 9852.5 C'], sizing: looked }, fresh, halted] : [market];
+      return ok({ bots: o.tracked ? [...bots, priced, unpriced] : bots });
     },
     logs: (name, n) => { calls.push(['logs', name, n]); return ok({ lines: ['one', 'two'] }); },
     dryRun: async (name) => { calls.push(['dryRun', name]); return ok({ lines: ['Dry run done: nothing was sent.'] }); },
@@ -99,5 +135,57 @@ describe('the routes', () => {
     assert.match(s, /^  offers sized from the balances every 3600 s: last look 2026-11-18T01:00:00\.000Z, the next when it runs again \(a start looks at once\)$/m, 'a bot that does not run names no next look');
     assert.match(await (await handle(req('/bots/market/start?text', { method: 'POST' }), TOKEN, f)).text(), /^Error: no yes/m);
     assert.match(await (await handle(req('/bots/market/halt?text', { method: 'POST' }), TOKEN, f)).text(), /halted\nRunning trades: #40/);
+    assert.doesNotMatch(s, /SOUL price from|price step/, 'nothing of prices for bots that track none');
+  });
+
+  test('?text: a bot whose entries track SOUL\'s price, under its other lines: each source (its key named, never shown, and whether its last read sent it), then each entry as its last price step left it', async () => {
+    const s = await (await handle(req('/status?text'), TOKEN, fake({ tracked: true }))).text();
+    const soul = s.slice(s.indexOf('soul (mainnet)'), s.indexOf('soul-new (mainnet)')).split('\n');
+    assert.deepEqual(soul, [
+      'soul (mainnet): running since 2026-11-18T00:00:00Z',
+      '  open offers: #4 sell 200000 SOUL',
+      '  SOUL price from coinmarketcap (with its key): 0.00289456 USD as of 2026-12-05T13:44:03.000Z; next read 2026-12-05T13:50:13.000Z',
+      '  SOUL price from coingecko (no key): none now, rate_limited since 2026-12-05T13:30:13.000Z; its last was 0.00286184 USD as of 2026-12-05T13:25:06.000Z; next read 2026-12-05T14:10:13.000Z',
+      '  SOUL price from kucoin: 0.00286 USD as of 2026-12-05T13:45:13.000Z; next read 2026-12-05T13:46:13.000Z',
+      '  SOUL price from gate: not read yet',
+      `  ${TRACKED_SELL}: 0.002975 USDC now; listed as offer #4 at 0.002975 USDC (as of 2026-12-05T13:45:14.000Z)`,
+      `  ${TRACKED_BID}: no price now (no fresh SOUL price from kucoin (no answer)); not listed (as of 2026-12-05T13:45:14.000Z)`,
+      '  running trades: #40 (pha_locked)',
+      '  a line',
+      ''
+    ]);
+    // A stopped bot with no price step kept for its config: its sources (a key set since its source's last read: not
+    // sent yet), and what its next session does.
+    assert.match(s, /^soul-new \(mainnet\): stopped since 2026-11-18T00:00:00Z\n  open offers: #3\n  SOUL price from coingecko \(key set, not yet read with it\): 0\.00286184 USD as of 2026-12-05T13:25:06\.000Z\n  SOUL price from kucoin: not read yet\n  its entries that track a price: no price step kept: its next session prices them$/m);
+  });
+
+  test('?text: a source that takes a key says, in the dry run\'s four words, whether a key is set now and whether its last read sent one; a source that takes none says nothing of keys', async () => {
+    const source = (name: string, key: string, lastWithKey: boolean, failing: { kind: string; since: string } | null = null) => ({
+      name, key, lastWithKey, usd: '0.00289456', at: '2026-12-05T13:44:03.000Z', failing, nextAt: '2026-12-05T13:50:13.000Z'
+    });
+    const bot = (name: string, sources: unknown[]) => ({ name, network: 'mainnet', mode: 'running', since: '2026-11-18T00:00:00Z', secrets: 'set', pricing: { usdc: 'USDC', sources, tracked: null } });
+    const f: FleetApi = {
+      ...fake(),
+      status: () => ({
+        status: 200,
+        body: {
+          ok: true,
+          bots: [
+            // A key set now: sent by the last read, or set since it.
+            bot('keyed', [source('coinmarketcap', 'set', true), source('coingecko', 'set', false)]),
+            // No key now: deleted since a read that sent it (refused with it), or none at all; and a source that takes none.
+            bot('keyless', [source('coinmarketcap', 'none', true, { kind: 'refused', since: '2026-12-05T13:44:03.000Z' }), source('coingecko', 'none', false), source('kucoin', 'n/a', false)])
+          ]
+        }
+      })
+    };
+    const s = await (await handle(req('/status?text'), TOKEN, f)).text();
+    assert.deepEqual(s.split('\n').filter((l) => l.includes('SOUL price from')), [
+      '  SOUL price from coinmarketcap (with its key): 0.00289456 USD as of 2026-12-05T13:44:03.000Z; next read 2026-12-05T13:50:13.000Z',
+      '  SOUL price from coingecko (key set, not yet read with it): 0.00289456 USD as of 2026-12-05T13:44:03.000Z; next read 2026-12-05T13:50:13.000Z',
+      '  SOUL price from coinmarketcap (no key; its last read sent one): none now, refused since 2026-12-05T13:44:03.000Z; its last was 0.00289456 USD as of 2026-12-05T13:44:03.000Z; next read 2026-12-05T13:50:13.000Z',
+      '  SOUL price from coingecko (no key): 0.00289456 USD as of 2026-12-05T13:44:03.000Z; next read 2026-12-05T13:50:13.000Z',
+      '  SOUL price from kucoin: 0.00289456 USD as of 2026-12-05T13:44:03.000Z; next read 2026-12-05T13:50:13.000Z'
+    ]);
   });
 });

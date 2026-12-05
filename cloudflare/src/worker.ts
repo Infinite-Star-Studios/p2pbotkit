@@ -24,6 +24,12 @@ export interface Env {
   KIT_ALLOW_MAINNET?: string;
   /** The bots and their configs, as JSON: npm run deploy uploads your bots.json as this secret. */
   BOTS_CONFIG?: string;
+  /**
+   * Optional secrets, one each for the whole Worker: a CoinMarketCap API key and a CoinGecko Demo API key, for the
+   * bots' entries that track SOUL's price on those sources (fleet.ts reads them; the bots' own secrets arrive the same way).
+   */
+  COINMARKETCAP_KEY?: string;
+  COINGECKO_KEY?: string;
 }
 
 /** The one object that runs every bot: the name every call and the cron use. */
@@ -52,7 +58,8 @@ export class BotFleet extends DurableObject<Env> {
       now: () => Date.now(),
       sleep,
       print: (line) => console.log(line),
-      // Every request of the kits: never follows a redirect (the runtime has no redirect "error"; fetch.ts).
+      // Every request of the kits, and every read of SOUL's price: never follows a redirect (the runtime has no
+      // redirect "error"; fetch.ts), so a price source's key never follows one to another host.
       fetch: noRedirectFetch(globalThis.fetch.bind(globalThis))
     }, loadBotsConfig(env.BOTS_CONFIG));
   }

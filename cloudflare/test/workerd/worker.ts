@@ -8,16 +8,45 @@
  * (ctx.abort), as an eviction or a deploy would. For the first seconds of
  * the first session its store says that a take was sent and not answered:
  * the runner then holds its order back, and must let everything else run.
+ * A second bot, "soul", lists a sell that tracks SOUL's price on KuCoin and
+ * Gate: the host's fetch answers those two with their real answers of
+ * 2026-12-05 and refuses every other request, so nothing leaves workerd.
  * Test only: never deployed.
  */
 import { DurableObject } from 'cloudflare:workers';
 import { Fleet, loadBots, type FleetKit } from '../../src/fleet.js';
 import { handle } from '../../src/http.js';
+import { noRedirectFetch } from '../../src/fetch.js';
 import { P2P_TOKENS, tokenToRaw, usdcToRaw, type HostedKitOptions, type LocalOffer, type OfferInput } from '../../../src/index.js';
 import { openStore } from '../../../src/store.js';
 import { sleep } from '../../../src/board.js';
 
-const BOTS = { fake: { network: 'devnet', offers: [{ symbol: 'TAZ', total: '6', min: '1', max: '2', price: '1.08' }], take: { symbol: 'TAZ', minPrice: '1.05', amount: '1', everyS: 600 } } };
+const BOTS = {
+  fake: { network: 'devnet', offers: [{ symbol: 'TAZ', total: '6', min: '1', max: '2', price: '1.08' }], take: { symbol: 'TAZ', minPrice: '1.05', amount: '1', everyS: 600 } },
+  // A sell 4% over the average of KuCoin's and Gate's SOUL-USDT mids, never under 0.0025.
+  soul: { network: 'devnet', offers: [{ symbol: 'SOUL', total: '200000', min: '1000', max: '50000', track: { source: ['kucoin', 'gate'], marginPct: 4, limitPrice: '0.0025' } }] }
+};
+/** KuCoin's and Gate's answers for SOUL, as they were read on 2026-12-05: the only requests the test Worker's fetch answers. */
+const PRICE_ANSWERS: Readonly<Record<string, string>> = {
+  'https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=SOUL-USDT': JSON.stringify({ code: '200000', data: { time: 1796477113314, sequence: '764173731', price: '0.00286', size: '102.1017', bestBid: '0.0028', bestBidSize: '2990.4231', bestAsk: '0.00292', bestAskSize: '209.6884' } }),
+  'https://api.gateio.ws/api/v4/spot/tickers?currency_pair=SOUL_USDT': JSON.stringify([{ currency_pair: 'SOUL_USDT', last: '0.002932', lowest_ask: '0.00296', lowest_size: '1353', highest_bid: '0.002953', highest_size: '1353', change_percentage: '-37.59', base_volume: '179253', quote_volume: '600.529686', high_24h: '0.004698', low_24h: '0.002932' }])
+};
+/** Each source the test Worker's fetch answers, by its URL: run.mjs counts its reads in the Worker's output. */
+const PRICE_SOURCE: Readonly<Record<string, string>> = {
+  'https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=SOUL-USDT': 'kucoin',
+  'https://api.gateio.ws/api/v4/spot/tickers?currency_pair=SOUL_USDT': 'gate'
+};
+/**
+ * The test Worker's fetch: those two answers to a GET of their exact URLs, and a refusal of anything else (no request
+ * leaves workerd). Each answered read is logged ("test: price read kucoin"), so that run.mjs sees when a source is read.
+ */
+async function priceSources(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  const body = PRICE_ANSWERS[url];
+  if (body === undefined || (init?.method ?? 'GET') !== 'GET') throw new TypeError(`test: nothing answers ${url} here`);
+  console.log(`test: price read ${PRICE_SOURCE[url]}`);
+  return new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+}
 const ADDRESS = { pha: 'P2K' + 'F'.repeat(44), base: `0x${'f1'.repeat(20)}` as `0x${string}` };
 let runs = 0;
 let orders = 0;
@@ -32,7 +61,12 @@ async function fakeKit(o: HostedKitOptions): Promise<FleetKit> {
   let running = false;
   const kit = {
     network: o.network, address: ADDRESS,
-    board: { offers: async () => [], recent: async () => ({ trades: [], next: null }), reference: async () => { throw new Error('none'); } },
+    board: {
+      // The board's list: the open offers in the store (of one token, when one is asked for), at their prices.
+      offers: async (q: { symbol?: string } = {}, _o?: unknown) => (await store.listOffers()).filter((x) => x.closedAt == null && (!q.symbol || x.symbol === q.symbol))
+        .map((x) => ({ id: x.id, side: x.side, symbol: x.symbol, status: 'open', price: x.price, remaining: x.tazTotal })),
+      recent: async () => ({ trades: [], next: null }), reference: async () => { throw new Error('none'); }
+    },
     store: {
       listOffers: () => store.listOffers(), listTrades: () => store.listTrades(),
       // Answered without any I/O, as the real store on this object's SQLite answers: a loop that asked this again
@@ -54,6 +88,11 @@ async function fakeKit(o: HostedKitOptions): Promise<FleetKit> {
       return rec;
     },
     async cancelOffer(id: number) { await store.patchOffer(id, { closedAt: Date.now() }); },
+    /** A new fixed price, kept in the store with the offer's price history (said in the bot's lines). */
+    async repriceOffer(id: number, change: { price: string }) {
+      log(`[kit] fake reprice of offer #${id} to ${change.price}`);
+      await store.patchOffer(id, { price: usdcToRaw(change.price).toString() });
+    },
     async buyUpTo() { return []; },
     async sellDownTo() { log(`[kit] fake order #${++orders}`); return []; },
     async run(_p: unknown, signal?: AbortSignal) {
@@ -75,12 +114,14 @@ export class TestFleet extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     const s = ctx.storage;
-    const vars = { ...(env as unknown as Record<string, unknown>), FAKE_PHA_KEY: '{}', FAKE_BASE_KEY: '{}' };
+    const vars = { ...(env as unknown as Record<string, unknown>), FAKE_PHA_KEY: '{}', FAKE_BASE_KEY: '{}', SOUL_PHA_KEY: '{}', SOUL_BASE_KEY: '{}' };
     this.#fleet = new Fleet({
       sql: s.sql,
       kv: { get: (k) => s.kv.get(k), put: (k, v) => s.kv.put(k, v), delete: (k) => s.kv.delete(k), keys: (prefix) => [...s.kv.list({ prefix })].map(([k]) => k) },
       setAlarm: (at) => s.setAlarm(at), getAlarm: () => s.getAlarm(), deleteAlarm: () => s.deleteAlarm(),
       env: vars, makeKit: fakeKit, now: () => Date.now(), sleep, print: (l) => console.log(l),
+      // As worker.ts gives its own: a fetch that never follows a redirect, here around the two price sources alone.
+      fetch: noRedirectFetch(priceSources),
       timing: { sessionMs: 6_000, deadmanMs: 3_000, watchEveryMs: 1_000, nextMs: 300, minJoinMs: 1_000, joinPollMs: 300, backoffMs: 2_000, backoffMaxMs: 8_000 }
     }, loadBots(BOTS));
   }

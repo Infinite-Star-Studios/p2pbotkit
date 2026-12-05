@@ -107,15 +107,20 @@ offers listed: sell offers, buy offers, or both.
    and takes nothing until you add yours there, at your own prices
    (`examples/README.md`, "The config"). Do not copy the devnet examples'
    prices: they are devnet's own, and on mainnet a price is a real trade at
-   that price.
+   that price. A SOUL offer or bid can instead track SOUL's price on
+   sources outside the board (CoinPaprika, CoinMarketCap, CoinGecko,
+   KuCoin, Gate), with your margin over it for a sell and under it for a
+   bid, never past a limit price you set (`examples/README.md`, "Offers
+   that track SOUL's price").
 4. **Funds.** Mainnet has no faucet. Send the bot only what it should trade:
    on Phantasma the tokens it sells, at least 1.1 SOUL and a few KCAL for
    fees; on Base the USDC it buys with and a little ETH for gas.
    `sh start.sh mainnet setup` shows its two addresses again at any time,
    also while the bot runs.
 5. **A dry run, then your yes.** Each start typed at a terminal shows a dry
-   run first (the balances, the open offers, the reference price, and what
-   the bot would list and take; it sends nothing), then asks you to type
+   run first (the balances, the open offers, the reference price, SOUL's
+   price on the sources of an entry that tracks it, and what the bot would
+   list and take; it sends nothing), then asks you to type
    `yes`, even with `KIT_ALLOW_MAINNET=1` set. Only then does it start the
    bot, with both mainnet switches (`--mainnet` and `KIT_ALLOW_MAINNET=1`)
    for that bot alone. It asks also when its output goes to a pipe or a file
@@ -572,8 +577,12 @@ instant check.
 
 - **Hardcoded trust.** Contract addresses, the escrow's code hash and admin,
   the token table (decimals and bounds), the timing and the fee caps are
-  compiled into the kit. The board's `/config`, the reference price and every
-  feed are display data: they never feed a signature.
+  compiled into the kit. The board's `/config` and its reference price are
+  display data: they never feed a signature. Outside SOUL prices that an
+  entry tracks (`track`) set the prices the bot lists, never past the
+  operator's `limitPrice`; a take at such a price is traded and signed for
+  like any other (checks 14 and 15), so those prices decide the USDC of
+  such trades within that limit.
 - **Checks before every signature.** Each step that signs runs its checks
   first. Only when all of them pass does the signer get an intent; it signs
   only intents the checks issued, at most 60 seconds old and once each, and
@@ -719,10 +728,11 @@ Instant offers need a key the owner flagged for them (`/me` shows
 
 ## Behind a proxy
 
-Node's built-in `fetch`, which the kit uses for the board and both chains,
-does not read `HTTPS_PROXY` by itself. On a machine that reaches the internet
-only through a proxy, set `NODE_USE_ENV_PROXY=1` as well (Node 22.21 or
-later) before you start the bot, for example
+Node's built-in `fetch`, which the kit uses for the board and both chains
+(and the runner for the price sources of an entry that tracks SOUL's
+price), does not read `HTTPS_PROXY` by itself. On a machine that reaches
+the internet only through a proxy, set `NODE_USE_ENV_PROXY=1` as well (Node
+22.21 or later) before you start the bot, for example
 `NODE_USE_ENV_PROXY=1 npm run seller`.
 
 ## Tests

@@ -126,19 +126,28 @@ before anything is read or sent.
 | `sizeFromBalances` | `false` | `true`: the bot lists each offer at what it holds, never more than the offer's `total`, and looks at its balances again every `sizeEveryS` seconds ("Offers sized from the balances", below). `false`: every offer is listed at its `total` as written, whatever the bot holds. |
 | `sizeEveryS` | `null` (3600 s, an hour) | With `sizeFromBalances`: the seconds between two looks at the balances, a whole number from 300 to 86400. Without it, it does nothing. |
 | `holdBack` | `{}` | With `sizeFromBalances`: amounts the bot holds back from its offers, by token, as text: `{"KCAL": "100", "USDC": "20"}` (`C`, `RA`, `TAZ`, `SOUL`, `KCAL`; `USDC` is for the buy offers; `"0"` is none). On KCAL and SOUL it comes besides what a seller's lock needs on top. Without `sizeFromBalances`, it does nothing. |
+| `priceKeyFiles` | none | For the entries that track SOUL's price: the key files of the price sources that take a key, `{"coinmarketcap": "<file>", "coingecko": "<file>"}`, each mode 0600 and holding the key alone. Optional: a source without a key is read on its keyless API ("Offers that track SOUL's price", below). |
 
 An offer (in `offers` or `bids`):
 `{"symbol": "TAZ", "total": "30", "min": "1", "max": "5", "price": "1.08"}`,
 or, to follow the reference price,
-`{"symbol": "RA", "total": "6", "min": "1", "max": "2", "follow": {"offsetBps": 200, "limitPrice": "1.90"}}`.
-Amounts are whole tokens and prices are USDC per whole token, both written
-as text. `offsetBps` is the offset from the reference price in basis points
-(200 is +2%); `limitPrice` is the lowest price of a sell and the highest of
-a buy; an optional `dailyMax` caps what the offer fills in 24 hours.
+`{"symbol": "RA", "total": "6", "min": "1", "max": "2", "follow": {"offsetBps": 200, "limitPrice": "1.90"}}`,
+or, for SOUL, to track SOUL's price on sources outside the board,
+`{"symbol": "SOUL", "total": "200000", "min": "1000", "max": "50000", "track": {"source": "average", "marginPct": 4, "limitPrice": "0.0025"}}`.
+Each has a `price`, a `follow` or a `track`, exactly one. Amounts are whole
+tokens and prices are USDC per whole token, both written as text.
+`offsetBps` is the offset from the reference price in basis points (200 is
++2%); `limitPrice` is the lowest price of a sell and the highest of a buy;
+an optional `dailyMax` caps what the offer fills in 24 hours. In a `track`,
+`source` names where the bot reads SOUL's price, `marginPct` is how far
+over that price a sell lists and how far under it a buy lists, in percent
+(a number: 4 is 4%), and `limitPrice` is as in a `follow` ("Offers that
+track SOUL's price", below).
 An offer in `offers` may add `"mode": "instant"`: its buyer locks the USDC
 first, then the bot locks its tokens. It needs `apiKeyFile` to name a key
 the owner flagged for instant offers, and runs on devnet only in this
-release (see "Instant offers" in `../README.md`). A bid cannot be instant.
+release (see "Instant offers" in `../README.md`). A bid cannot be instant,
+and neither can an entry that tracks SOUL's price.
 
 A recurring order (`take`):
 `{"symbol": "TAZ", "minPrice": "1.05", "amount": "2", "everyS": 120}` sells
@@ -152,18 +161,20 @@ of one order.
 Without this option an offer is listed at the `total` its entry gives,
 whatever the bot holds. With `"sizeFromBalances": true` a sell offer lists
 what the bot holds of its token, and a buy offer what the bot's USDC buys at
-the offer's price (at its `limitPrice` when it follows the reference price),
-rounded down to hundredths of a token. `total` is then the most the offer
-ever lists and `max` the most one trade takes; `max` is lowered to the
-listed amount when that is smaller, and under `min` nothing is listed. So a
+the offer's price (at its `limitPrice`, the most it pays, when it follows
+the reference price or tracks SOUL's price), rounded down to hundredths of
+a token. `total` is then the most the offer ever lists and `max` the most
+one trade takes; `max` is lowered to the listed amount when that is
+smaller, and under `min` nothing is listed. So a
 `total` written for the balance of one day lets the offer shrink and never
 grow: set `total` to the most you would ever want listed, and `max` to the
 most one trade may take. One offer holds at most 100,000 C, 10,000 RA,
 10,000,000 TAZ, 100,000,000 SOUL or 300,000,000 KCAL; one trade takes at
 most 100,000 C, 5,000 RA, 100,000 TAZ, 1,000,000 SOUL or 30,000,000 KCAL,
 and costs at most 100,000 USDC (for an offer that follows the reference
-price: 1,000 USDC at its limit price on mainnet, 10,000 on devnet). To list
-more of a token than one offer holds, write a second entry for it.
+price or tracks SOUL's price: 1,000 USDC at its limit price on mainnet,
+10,000 on devnet). To list more of a token than one offer holds, write a
+second entry for it.
 When an entry's own `total` is what keeps the bot from listing more, the
 bot says so at each look, with what it could list more.
 
@@ -217,9 +228,437 @@ fills that one up again and lists the later ones again at what is left.
   own cancel, the bot cancels nothing more in that look.
 - Each time an offer is listed again, the store keeps the record of the
   closed one.
+- An entry that tracks SOUL's price is neither listed nor sized while it
+  cannot be listed at its price now (it has no price, or the kit would
+  refuse it at that price: check 7), and never holds the next look back:
+  it is listed at the first sync once its price allows it. Its bid is
+  sized at its `limitPrice`, the most it pays, so its size stays as SOUL's
+  price moves ("Offers that track SOUL's price", below).
 - Before you turn the option off, put each `total` back to an amount the
   bot holds: without the option every offer is listed at its `total` as
   written.
+
+## Offers that track SOUL's price
+
+The board publishes no reference price for SOUL, so an offer that follows
+the reference price (`follow`) cannot price SOUL. A SOUL entry of `offers`
+or `bids` can track SOUL's price on sources outside the board instead: with
+a `track` in place of its `price`, the bot reads SOUL's price from the
+sources the entry names, lists a sell your margin over that price and a
+bid your margin under it, and moves the offer's price as SOUL's price
+moves, never past the entry's `limitPrice`.
+
+```json
+"offers": [
+  { "symbol": "SOUL", "total": "200000", "min": "1000", "max": "50000",
+    "track": { "source": "average", "marginPct": 4, "limitPrice": "0.0025" } }
+],
+"bids": [
+  { "symbol": "SOUL", "total": "200000", "min": "1000", "max": "50000",
+    "track": { "source": ["kucoin", "gate", "coingecko"], "marginPct": 3, "limitPrice": "0.0032" } }
+]
+```
+
+This sells SOUL 4% over the average of all five sources, never under
+0.0025 USDC per SOUL, and buys it 3% under the average of KuCoin, Gate and
+CoinGecko, never over 0.0032 USDC. One side can track while the other keeps
+fixed prices. The bid's 3% margin can, for a while, put it over KuCoin's
+price ("One price from several sources", below).
+
+- `source`: one source (`"kucoin"`), `"average"` for all five, or a list of
+  two to five of them (`["kucoin", "gate", "coingecko"]`). Another spelling
+  is refused with the name to write: `"cmc"` is written `"coinmarketcap"`.
+- `marginPct`: a percent from 0 to 50, as a number with at most two
+  decimals and no sign. A sell lists that much over SOUL's price and a buy
+  that much under it: write `3`, not `-3`, for a bid 3% under the price.
+  The price is rounded to USDC's 6 decimals on the bot's side: a sell up,
+  a buy down.
+- `limitPrice`: USDC per SOUL, as text: the lowest price a sell lists at,
+  and the highest a buy lists at. A price past it is listed at the limit
+  itself.
+
+SOUL only, and standard offers only: an entry of another token, or one with
+`"mode": "instant"`, is refused. When the bot reads its config it checks
+the entry at its `limitPrice`, as it checks a following offer: check 7
+(`../docs/CHECKS.md`), and its largest trade (`max`) at that price may cost
+at most 1,000 USDC on mainnet (10,000 on devnet), the most one take of such
+an offer may cost. A recurring order (`take`) keeps its own fixed price.
+
+### Where the price comes from
+
+| `source` | What the bot reads | Read every | A reading counts for |
+|---|---|---|---|
+| `coinpaprika` | CoinPaprika's USD price of `soul-phantasma`, at its own time | 5 minutes | 20 minutes |
+| `coinmarketcap` | CoinMarketCap's USD price of id 2827, at its own time | 5 minutes | 10 minutes |
+| `coingecko` | CoinGecko's USD price of `phantasma`, at its own time | 5 minutes | 10 minutes |
+| `kucoin` | The middle of KuCoin's SOUL-USDT book (halfway between its best bid and its best ask), when the bot reads it | 1 minute | 2 minutes |
+| `gate` | The middle of Gate's SOUL_USDT book, when the bot reads it | 1 minute | 2 minutes |
+
+Each source is asked for Phantasma's SOUL by its own id, never by the
+symbol SOUL, which other coins share. The first three are aggregators: they
+publish a price of their own, with its time. KuCoin and Gate are exchanges:
+a book with no bid or no ask, a crossed one, or one whose best bid and best
+ask are more than 10% apart gives no price. A reading counts for the time
+in the table: an aggregator's from its own time, an exchange's from when
+the bot read it. An aggregator's time up to 5 minutes ahead of the bot's
+clock, the most the kit lets that clock be off (check 25), counts as the
+time the bot read it; one further ahead is an unreadable answer.
+
+The bot reads only the sources its entries name, one after another, each
+at the pace in the table, at most 8 seconds a read and 20 seconds a look.
+After a failure a source waits longer: its pace doubled for each failure in
+a row, up to an hour, and at least as long as a 429 answer's Retry-After
+asks (up to an hour). A source that answers but gives no price now (a book
+too thin to price, an aggregator's price too old) is read again at its
+pace. A read made early for a take that waits (an exchange's, at most
+every 10 seconds: "Takes on such an offer", below) never makes the wait
+longer when it fails, unless it is answered 429 or refused, and then it
+never makes it shorter. Every request is a GET that never follows a
+redirect, and a key travels only in its header. On a machine the bot keeps
+what it read in memory: each start reads every source afresh, and starts
+its hour of prices (below) afresh.
+
+The five are not independent. When this was written (December 2026),
+KuCoin carried most of SOUL's trading, and the three aggregators' prices
+followed KuCoin's, in US dollars. SOUL's market is thin: KuCoin's best bid
+and best ask were about 4% apart, and a small trade can move every source
+at once.
+
+### One price from several sources
+
+With one source, the entry's price is that source's fresh reading, and it
+has no price while there is none. With several (a list, or `"average"`),
+the readings that are not fresh are left out, and the rest give a price
+only when:
+
+- at least two of them are fresh, so a list of two needs both;
+- at least one of them is an exchange's, when the entry's sources include
+  KuCoin or Gate (an exchange moves first);
+- the highest of them is at most 5% over the lowest. No reading is ever
+  left out: while they are further apart the entry has no price
+  (`its sources disagree: kucoin and coingecko are more than 5% apart`),
+  so a majority that lags never outvotes an exchange that moves.
+
+The price is then the mean of those readings: the average the entry asks
+for. A list of two is not safer than one source: it has no price whenever
+either one fails. Three or more ride out one source that fails, unless it
+is their only exchange; `"average"`, with both KuCoin and Gate, rides out
+any one.
+
+Readings that agree can still leave the mean some way from the source
+that moved first: while the others have not followed it, up to 2.5% with
+two fresh readings, 3.3% with three, 3.75% with four and 4% with five.
+Take the bid above, on KuCoin, Gate and CoinGecko at -3%: KuCoin falls to
+0.00286 while Gate and CoinGecko still read 0.0030 (4.9% over it, so they
+agree); their mean is 0.00295333, and the bid, 0.002864, is over KuCoin's
+price. A sell sits under an exchange that rises the same way. So a margin
+smaller than that gap puts the entry on the wrong side of the exchange
+that moved, until the others follow. For a margin under about 2.5%, track
+KuCoin alone (`"kucoin"`). A list of the two exchanges is still the mean
+of two readings: it can sit up to 2.5% from KuCoin while Gate's book,
+thinner than KuCoin's, lags it, and it has no price whenever either one
+fails. On 5 December 2026 the middle of Gate's book sat 3.4% over
+KuCoin's. With KuCoin at 0.00286 and Gate at 0.003 (4.9% apart, so they
+agree), a 1% bid on `["kucoin", "gate"]` lists at 0.0029, over KuCoin's
+price; on `"kucoin"` alone it lists at 0.002831.
+
+The bot keeps the prices it works out for each set of sources over the last
+hour. While the highest of them is more than 10% over the lowest, the entry
+has no price, as the board pauses its own following offers: its offer is
+cancelled, and listed again once the last hour's prices lie within 10% of
+each other.
+
+An entry on aggregators alone lists, and accepts takes, at a reading up to
+10 minutes old by the source's own time (20 for CoinPaprika, whose free
+data itself refreshes only every 5 to 10 minutes), and no read is made for
+a take. SOUL has moved more than 10% within an hour: give such an entry a
+margin wider than SOUL moves in 20 minutes, or add an exchange to its
+sources. Its price then needs a fresh exchange reading, and a take waits
+for one read after it came, though that price can still sit up to 4% from
+the exchange's (above).
+
+KuCoin and Gate price SOUL in USDT, the aggregators in US dollars, and the
+board pays USDC: the bot treats the three as equal. Nothing checks that
+they are. If USDT or USDC trades away from one US dollar, every price the
+bot lists is off by as much, which can take up a margin of a few percent.
+
+### What the bot does with it
+
+When an entry tracks SOUL's price, the bot first cancels each open offer
+that no entry of its config lists as it is listed now (an entry whose
+amounts you changed, or a fixed entry whose price you changed, lists a new
+offer), as a sync would:
+`Offer #5 cancelled: the config no longer lists it.`
+Then it starts `run()`, and lists right after, at its first price step.
+Once a minute, right before the bot checks its offers against its config,
+a price step reads the sources that are due, works out each entry's price
+now, and looks at each entry's offer (a take that waits for a fresh price
+brings one sooner, below):
+
+- **No offer yet:** the entry is listed at its price now, and the bot's
+  words for it end with that price (`Listed offer #8: sell 200000 SOUL (1000 to 50000 per trade) tracking the average of SOUL on coinpaprika, coinmarketcap, coingecko, kucoin and gate +4%, never below 0.0025 USDC, at 0.002985 USDC now.`).
+  Without a price now, or while the kit would refuse it at that price
+  (check 7, below), it is not listed, and a line that starts "Not listing"
+  says why.
+- **The price moved:** once the entry's price now is 0.5% or more from the
+  price its offer is listed at, the bot reprices the offer in place, under
+  the same number:
+  `Offer #7 repriced from 0.0027 to 0.002783 USDC (SOUL at 0.00287 USD on kucoin, gate and coingecko, -3%).`
+  Trades already made keep their price, and the board refuses a take that
+  names the old price after the reprice. The bot compares with the price
+  the board's list of SOUL offers shows for the offer; while that list
+  does not show it, or cannot be read, with the price the bot last set for
+  it. A reprice that failed in this run (on Cloudflare, in this session)
+  is not taken as done: the next price step compares with the board's
+  price again, or, while the board's list does not show the offer,
+  reprices it to its price now:
+  `Offer #7 repriced to 0.002783 USDC (its price on the board was not known; SOUL at 0.00287 USD on kucoin, gate and coingecko, -3%).`
+- **No price now:** the offer is cancelled, and listed again once its entry
+  has a price:
+  `Offer #7 cancelled: fewer than two of its sources give a fresh SOUL price: kucoin (no answer), gate (rate limited); the bot lists it again once it has a price.`
+  The bot also cancels an offer the board lists past its entry's
+  `limitPrice` (after you changed it), and lists the entry again at its
+  price now; and an offer the kit refuses at its new price (check 7: for a
+  bid, its smallest trade under 1 USDC, and the bot names the `min` that
+  would list it), which it lists again once the kit takes it at its price.
+- **A long price history:** the kit accepts a take at any price in an
+  offer's price history (checks 14 and 15), and each reprice adds one.
+  Once that history holds 500 prices, the bot cancels the offer when no
+  take waits on it, and lists the entry again at its price now, under a
+  new number and with a new history.
+
+An entry that tracks SOUL's price takes an offer of its terms (side,
+token and amounts) at whatever price it is listed at, so two such entries
+with the same terms (a ladder of margins, say) could each take the
+other's offer. Each keeps the offer it had within a run. At a start (on
+Cloudflare, at each session), those that can be listed at their price now
+choose first, each the offer whose price is nearest its own price now
+(with `sizeFromBalances`, the largest one first).
+
+The bot never meets its own other side of SOUL. A tracked bid has no price
+while its price now is at or over the price of one of the config's SOUL
+sells (a fixed one at its price, a tracked one at its own price now), and
+a tracked sell none while its price now is at or under the price of one of
+its SOUL bids; when both sides track, both have none. Their offers are
+cancelled, as for no price, and listed again once the prices are apart:
+`Offer #7 cancelled: its price now would meet this bot's own SOUL sell; the bot lists it again once it has a price.`
+That can come when the two sides track different sources, or a fixed price
+near SOUL's. An entry that follows the reference price is left out: the bot
+does not know its price.
+
+When a cancel fails (the board does not answer, or limits the bot), the
+offer stays listed: the bot holds every take on it, does not list its entry
+a second time, and tries the cancel again at each price step. A line that
+starts "Offer #7 could not be cancelled yet" says so, with the reason. Once
+the cancel goes through, its line gives the reason it was asked for, and,
+when the entry can be listed at its price now by then, that it is listed
+again at that price:
+`Offer #7 cancelled: its cancel was asked for when fewer than two of its sources give a fresh SOUL price: kucoin (no answer), gate (rate limited); the bot lists its entry again at its price now.`
+
+A source that fails is named once when it starts to fail
+(`No SOUL price from coinmarketcap now: it allows no more reads for now, and the bot waits as long as it asks (rate_limited).`),
+again at most once an hour while it keeps failing (a line that starts
+"Still no SOUL price from coinmarketcap"), and when it answers again
+(`The SOUL price from coinmarketcap is read again.`). The word in
+parentheses names the failure: `network` (no answer in time),
+`rate_limited` (a 429 answer), `refused` (401 or 403: the key, or reads
+from this address), `http` (another error answer), `unreadable` (an answer
+the bot cannot read as its price), `not_listed` (the source does not list
+SOUL), `thin_book` (an exchange's book that gives no price), `stale` (an
+aggregator's newest price too old), or `no_fetch` (a bot of your own that
+calls `runBot` without `priceFetch`: then nothing is read).
+
+Changing an entry's `source`, `marginPct` or `limitPrice` keeps its offer,
+which the next price step reprices as above (or cancels and lists again,
+when the board lists it past the new `limitPrice`). Changing its amounts
+lists it afresh, as for any entry. With `sizeFromBalances` a tracked bid
+is sized at its `limitPrice`, and an entry that cannot be listed at its
+price now is neither listed nor sized ("Offers sized from the balances",
+above).
+
+### Takes on such an offer
+
+The kit accepts a take at any price the bot set for the offer, once its
+checks pass. With an entry that tracks SOUL's price in its config, the bot
+first finds which entry a take's offer is, by its terms (side, token,
+amounts, and a fixed entry's price): the entry that has it (above), and,
+when the board has closed that offer, fully taken, while the take waits,
+the entry that listed it. The bot knows which entry listed an offer within
+one run only (on Cloudflare, one session, about 6 minutes): after a restart
+(on Cloudflare, at each session), a take on an offer that closed before is
+judged by the entry with its terms whose price now is nearest the offer's
+price, one that can be listed now first. In a ladder of entries with the
+same terms, once SOUL has moved more than about half the gap between two
+of their prices, a restart gives an offer, open (above) or closed, to the
+neighbouring entry, not the one that listed it: a take that waited across
+the restart is then accepted at most 0.5% worse than that entry's price
+now, a price the config itself lists those terms at. A fixed entry's offer
+is one that never had another price: a take on it keeps the kit's rule, at
+that price only, and a take on a following entry's offer keeps the kit's
+rule. While the config has an entry that tracks SOUL's price, an offer the
+bot repriced is never taken for a fixed entry's, even once its price is
+that entry's (a config without one keeps the kit's own rule, as before). A
+take on an offer that no entry lists is held, and the bot cancels that
+offer (before `run()` starts, and at each sync while that cancel fails):
+`Take #12 on offer #5 waits: no entry of the config lists this offer as it is listed now: the bot cancels it.`
+On an offer of an entry that tracks SOUL's price the bot adds a rule of its
+own: it accepts a take only when all of these hold, and otherwise holds it,
+with a line that starts "Take #12 on offer #7 waits" and says why:
+
+- the offer is not one whose cancel failed;
+- its entry has a price now;
+- when the entry's sources include an exchange, that price rests on an
+  exchange reading made after the take came: the bot reads its exchanges
+  for it at once (at most every 10 seconds), and a reading timed ahead of
+  the machine's clock (a clock that stepped back since that read) never
+  counts as one, not even once the clock has passed its time again;
+- the take's price is within the entry's `limitPrice`;
+- the take's price is no worse for the bot than its price now by more than
+  0.5%.
+
+The kit asks about a held take again a few seconds later; the board cancels
+a take left unanswered for 2 minutes, and an unanswered take is not a
+no-show. A take that comes before the bot has a price for its entry (right
+after a start, for one) waits for it. An entry on aggregators alone gets
+no read made for a take: its takes are judged on readings that lag
+(above).
+
+### The limit, and a wrong price
+
+`limitPrice` is the price the bot trades at when its sources are wrong:
+when they read SOUL far too high, a bid is listed at its `limitPrice`;
+when they read it far too low, a sell is; and takes at that price are
+accepted. The 5% agreement stops an entry whose fresh sources are more
+than 5% apart, so one source that is off by more than that among fresh
+others gives no price rather than a wrong one; one that is off by less
+still moves the price, by its share of the mean (above), and an entry on
+one source has no such check at all. The hour's 10% stops a sudden jump. A
+price that is wrong from the start, that drifts, or that every source
+shows (the aggregators follow KuCoin, whose book is thin) is held back by
+the limit alone. An exchange's reading is timed when the bot reads it, so
+a book that stopped trading still reads as fresh while it shows a bid and
+an ask. Nothing caps what such an entry trades in a day, as `dailyMax`
+does for a following offer: an offer that fills is listed again within a
+minute, while the bot holds what its smallest trade needs. Set
+`limitPrice` where you would still be glad to trade, and `total` and `max`
+to what you would trade there.
+
+### Bids at low prices: pick `min`
+
+Check 7 runs at the entry's `limitPrice` when the bot reads its config. For
+a sell that is its lowest price, so its smallest trade is worth at least
+1 USDC at every price it lists at. For a bid it is the highest: at a lower
+price its smallest trade (`min`) can be worth less than 1 USDC, the least
+one trade may be, and the kit then refuses to list it. The bot says so,
+does not list the bid, and lists it again once its price allows; when it
+cancels a listed bid for this, its line names the `min` that would list it.
+The dry run gives the lowest price each bid still lists at. Pick a bid's
+`min` against the lowest SOUL price at which it should stay listed: worth
+at least 1 USDC there, and better 2. A `min` of 1000 SOUL keeps a bid
+listed down to 0.001 USDC per SOUL.
+
+### Keys
+
+CoinMarketCap and CoinGecko take an optional key; the other three take
+none. On a machine, name each key's file in `priceKeyFiles`:
+
+```json
+"priceKeyFiles": { "coinmarketcap": "./keys/coinmarketcap-key.txt", "coingecko": "./keys/coingecko-key.txt" }
+```
+
+Each file holds the key alone, mode 0600 (`chmod 600` it), and is read as
+the bot's own key files are: a file others can read, or an empty one,
+stops the start. A key travels only in its header (`X-CMC_PRO_API_KEY` for
+CoinMarketCap, `x-cg-demo-api-key` for CoinGecko), never in a URL or in a
+line the bot prints. With a key the bot asks CoinMarketCap's keyed API,
+without one its keyless public API. A CoinGecko key is a free Demo key (a
+Pro key does not work here). On Cloudflare the keys are the Worker's
+secrets `COINMARKETCAP_KEY` and `COINGECKO_KEY` instead, one of each for
+all its bots (`../cloudflare/README.md`).
+
+### Quotas and terms
+
+Each source sets its own limits and terms of use, and keeping to them is
+yours to do, not the kit's. What they said in December 2026:
+
+- **CoinPaprika:** no key; its free plan allows 20,000 reads a month and is
+  for personal use (commercial use needs a paid plan).
+- **CoinMarketCap:** without a key, a pool shared per network address
+  (about one read a minute), which CoinMarketCap calls meant for trying it
+  out, not for production; its free Basic key allows 15,000 credits a
+  month, and one read of SOUL takes one.
+- **CoinGecko:** without a key, about 5 reads a minute per network address,
+  and CoinGecko says its keyless API is not for scheduled polling, which is
+  what a bot does; its free Demo key allows 10,000 reads a month and asks
+  for attribution to CoinGecko.
+- **KuCoin and Gate:** public market data, with no key and no monthly
+  quota, under their own terms.
+
+The bot reads an aggregator at most every 5 minutes: about 8,900 reads in a
+31-day month for one bot, within each free plan above. Failed reads count
+too. On a machine each start and each dry run reads every source once
+more, and each bot reads on its own, so two bots with one key use it twice
+as fast; on Cloudflare one feed reads for all the Worker's bots
+(`../cloudflare/README.md`). Keyless reads are counted per network address:
+on an address that many share (a cloud's) they run out sooner.
+
+### In a dry run
+
+With an entry that tracks SOUL's price, `--dry-run` reads each of its
+sources once (GETs to the sources themselves) and prints each source's
+price, or why it has none and what to do about it; each such entry's price
+now, with SOUL's price, the sources it comes from and how far apart they
+are, how far its `limitPrice` is from SOUL's price, and for a bid the
+lowest price it still lists at; then what a start would do: list the
+entry, keep, reprice or cancel its offer, or not list it, and why. A
+source that takes a key says whether a key is set now and whether the
+read it shows sent one: `(with its key)`,
+`(key set, not yet read with it)`, `(no key; its last read sent one)` or
+`(no key)`. For the config above, with its bid already listed as offer #7
+at 0.0027 USDC, and CoinMarketCap answering a keyless read with 429:
+
+```
+SOUL price from coinpaprika: 0.002869 USD as of 2026-12-05T13:57:05Z.
+SOUL price from coinmarketcap (no key): none now, it allows no more reads for now, and the bot waits as long as it asks (rate_limited): set a key for it (keyless reads from an address that many share, such as a cloud's, run out soon), or leave coinmarketcap out of track.source.
+SOUL price from coingecko (no key): 0.00287 USD as of 2026-12-05T13:59:30Z.
+SOUL price from kucoin: 0.00286 USD as of 2026-12-05T14:00:00Z.
+SOUL price from gate: 0.00288 USD as of 2026-12-05T14:00:00Z.
+Tracked: sell 200000 SOUL (1000 to 50000 per trade) tracking the average of SOUL on coinpaprika, coinmarketcap, coingecko, kucoin and gate +4%, never below 0.0025 USDC: SOUL at 0.00286975 USD on coinpaprika, coingecko, kucoin and gate (0.7% apart), so 0.002985 USDC now; its limitPrice is 12.9% under SOUL's price.
+Tracked: buy 200000 SOUL (1000 to 50000 per trade) tracking the average of SOUL on kucoin, gate and coingecko -3%, never above 0.0032 USDC: SOUL at 0.00287 USD on kucoin, gate and coingecko (0.7% apart), so 0.002783 USDC now; its limitPrice is 11.5% over SOUL's price; as a bid it lists down to 0.001 USDC, where its smallest trade is worth 1 USDC.
+Would list: sell 200000 SOUL (1000 to 50000 per trade) tracking the average of SOUL on coinpaprika, coinmarketcap, coingecko, kucoin and gate +4%, never below 0.0025 USDC, at 0.002985 USDC.
+Would reprice offer #7 from 0.0027 to 0.002783 USDC.
+```
+
+When no such entry could be priced, a closing line says so. A dry run
+never reprices or cancels anything.
+
+On Cloudflare one feed reads for every bot of the Worker, and a dry run
+reads only the sources that are due: one read within its pace, or waiting
+after failures, is shown as the feed keeps it, with its times. The same
+config a minute after a session read every source, with the Worker's
+CoinGecko key set:
+
+```
+SOUL price from coinpaprika: not read now (its next read is due at 2026-12-05T14:05:00Z); kept: 0.002869 USD as of 2026-12-05T13:57:05Z.
+SOUL price from coinmarketcap (no key): not read now (its next read is due at 2026-12-05T14:10:00Z); kept: none since 2026-12-05T14:00:00Z, it allows no more reads for now, and the bot waits as long as it asks (rate_limited): set a key for it (keyless reads from an address that many share, such as a cloud's, run out soon), or leave coinmarketcap out of track.source.
+SOUL price from coingecko (with its key): not read now (its next read is due at 2026-12-05T14:05:00Z); kept: 0.00287 USD as of 2026-12-05T13:59:30Z.
+SOUL price from kucoin: 0.00286 USD as of 2026-12-05T14:01:00Z.
+SOUL price from gate: 0.00288 USD as of 2026-12-05T14:01:00Z.
+```
+
+A source that was due, but that the look had no time left for (slow
+sources before it, or other bots' looks holding the feed's turn), is
+shown as kept too, with
+`not read now (due, but this look had no time left for it)`. The feed
+keeps whether each read sent a key. So a key set since the read shown
+says `(key set, not yet read with it)`, and a 429 or a refusal of that
+keyless read then says `its next read is made with its key` (a key the
+bot cannot send, with a space in it, say, gives `check its key` instead);
+a key taken away since says `(no key; its last read sent one)`, and a 429
+or a refusal of that read says `its next read is made without a key`. The
+labels cannot tell two keys apart: after a key is put in place of another,
+`(with its key)` names the old key's read until the new key is first sent,
+an hour at most after a 429.
 
 ## Prices and the devnet ratio
 
@@ -267,7 +706,10 @@ send, and its closing lines count the writes and sends it refused (always 0)
 and name any check a real start would stop on. With `sizeFromBalances` it
 prints what a look at the balances would do now. It knows what is left of
 an offer from the board's public list alone (asking for one offer is a
-write), so an offer the board no longer shows is printed as kept.
+write), so an offer the board no longer shows is printed as kept. With an
+entry that tracks SOUL's price it also reads that entry's price sources
+once, and prints what they say and what a start would list, reprice or
+cancel ("Offers that track SOUL's price", above).
 
 ## Stopping, restarting
 
@@ -424,8 +866,9 @@ restarting" above).
 
 ## Behind a proxy
 
-Node's built-in `fetch`, which the kit uses for the board and both chains,
-does not read `HTTPS_PROXY` by itself. On Node 22.21 or later, set
+Node's built-in `fetch`, which the kit uses for the board and both chains
+(and the runner for the price sources of an entry that tracks SOUL's
+price), does not read `HTTPS_PROXY` by itself. On Node 22.21 or later, set
 `NODE_USE_ENV_PROXY=1` as well when the machine reaches the internet only
 through a proxy.
 
@@ -434,6 +877,7 @@ through a proxy.
 | File | What it is |
 |---|---|
 | `seller-bot.ts` | The seller bot, and the runner both bots use. |
+| `soul-price.ts` | SOUL's price from outside the board (CoinPaprika, CoinMarketCap, CoinGecko, KuCoin, Gate), for the entries that track it. |
 | `buyer-bot.ts` | The buyer bot. |
 | `seller.devnet.example.json`, `buyer.devnet.example.json` | Their configs. |
 | `market-bot.ts` | The market bot: the same runner, with your own config (`market.mainnet.json` in the kit's folder unless `--config` names another). |

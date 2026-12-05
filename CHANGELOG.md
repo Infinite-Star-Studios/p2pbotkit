@@ -78,6 +78,82 @@ refusal are the same.
   look across sessions (`TradeSession.sized`), and `status` shows it.
   `examples/README.md`, "Offers sized from the balances", has the rules.
   With the option off every bot behaves as before.
+- The runner: a SOUL offer or bid can track SOUL's price on sources
+  outside the board, with a `track` in place of its `price` (the board
+  publishes no reference price for SOUL, so a `follow` cannot price it).
+  It reads CoinPaprika, CoinMarketCap, CoinGecko, KuCoin or Gate, a list of
+  two to five of them, or `"average"` for all five
+  (`examples/soul-price.ts`), and lists the entry `marginPct` percent over
+  that price (a sell) or under it (a bid), never past its `limitPrice`,
+  which is checked as a following offer's limit is. Several sources give
+  the mean of their fresh readings, only while the highest is at most 5%
+  over the lowest. It reprices the offer in place once that price is 0.5%
+  from the board's price for it (or from the price the bot last set, while
+  the board's list does not show it); cancels it while there is no price
+  (no fresh reading, fresh readings more than 5% apart, SOUL moving more
+  than 10% within the hour, or a price that would meet the bot's own other
+  side of SOUL, leaving out an entry that follows the reference price,
+  whose price the bot does not know); and holds a take on it past the
+  limit, or more than 0.5% worse for the bot than the price now, read
+  after the take came when the entry tracks an exchange. With an entry
+  that tracks a price, the offers no entry lists are cancelled before
+  `run()` starts, and the takes on them are held. Within a run (on
+  Cloudflare, a session) entries with the same terms each keep the offer
+  they had, and a take on an offer the board has closed is judged by the
+  entry that listed it. A new run gives each entry the open offer nearest
+  its price now, and judges a take on a closed one by the entry with its
+  terms whose price now is nearest the offer's price: in a ladder of such
+  entries, once SOUL has moved more than about half the gap between two of
+  their prices, that is the neighbouring one, and a take that waited from
+  the run before is accepted at most 0.5% worse than that entry's price
+  now. While the config has an entry that tracks a price, an offer the bot
+  repriced is never taken for an entry with a fixed price, whose takes
+  keep the kit's rule, at that price only (a config without one keeps the
+  kit's own rule, as before).
+  A source that fails waits longer before its next read, up to an hour;
+  one that answers without a price now (a book too thin, a price too old)
+  is read again at its pace, and a read made early for a take never makes
+  the wait longer unless it is answered 429 or refused. Keys for
+  CoinMarketCap and CoinGecko are optional, in 0600 files named by
+  `priceKeyFiles`. `examples/README.md`, "Offers that track SOUL's
+  price", has the rules. A config without `track` behaves as before.
+- The runner (`examples/seller-bot.ts`): `BotKit` includes `repriceOffer`
+  (`createKit`'s kit has it; a fake kit of your own needs it too).
+  `trade()` takes the reader of SOUL's price as `TradeOptions.prices` (a
+  host makes one and shares it among its bots) and hands each price step's
+  outcome to `TradeSession.tracked`, and, once a stop has cancelled every
+  offer, entries with no price and none listed. `runBot` reads prices only
+  through `RunBotOptions.priceFetch`, which only `mainOf` passes (the
+  process's own `fetch`), so a caller that passes none reads no price at
+  all. `pricesNow` gives every entry's price now, `lowestListed` the
+  lowest price a bid still lists at, `trackedSources` the sources a
+  config's entries track, and `usdText` a price in USD as the lines print
+  it. The reader (`PriceReader`) takes an `onLine` that receives each line
+  about a source as it is made, so that a host can say it to every bot
+  that reads that source, keeps whether each source's last read sent a
+  key (`SourceState.keyed`), and says whether the key set for a source is
+  one a read can send (`PriceReader.keySendable`: printable ASCII with no
+  space, at most 512 characters; any other is never sent). A config
+  without `track` reads no price and behaves as before.
+- `cloudflare/`: one reader of SOUL's price per object, shared by all its
+  bots and their dry runs, so each source is read once per pace for the
+  whole fleet; what it read, its waits after failures and its hour of
+  prices are kept in the object across sessions. A dry run reads the
+  sources that are due and shows the others as the feed keeps them, with
+  their times (a due one that the look had no time left for says so), and
+  for a source that takes a key, whether one is set now and whether the
+  read shown sent one. The optional Worker-wide secrets
+  `COINMARKETCAP_KEY` and `COINGECKO_KEY` hold the keys. A key set (which
+  deploys the Worker anew) is tried at the next look when its source's
+  last read was made without one, or was refused; a source rate limited
+  with its key keeps its wait; a source whose key was deleted after its
+  last read sent it is read at the next look, without a key. Each line
+  about a source goes to every bot that reads that source. `status` shows
+  each source (whether its key is set and whether its last read sent one,
+  its price, time, failure and next read, never a time past) and each
+  tracked entry's price and listing; after a stop, its entries show no
+  price and no listing. `npm run check-config` gives a tracked bid's
+  lowest price. A fleet whose configs have no `track` behaves as before.
 
 ## 0.3.1 (21 November 2026)
 

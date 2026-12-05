@@ -35,4 +35,8 @@
   //   MARKET_STORE_KEY   optional: 64 hex digits that seal its control tokens and swap secrets at rest
   // and once for the Worker:
   //   CONTROL_TOKEN      32 or more random characters: openssl rand -hex 32 | npx wrangler secret put CONTROL_TOKEN
+  // and, optional, once for the Worker when a bot's entry tracks SOUL's price ("track"), shared by every bot:
+  //   COINMARKETCAP_KEY  a CoinMarketCap API key (its free Basic plan), for the entries that read coinmarketcap
+  //   COINGECKO_KEY      a CoinGecko Demo API key (free), for the entries that read coingecko
+  // Without them those two sources are read without a key, from Cloudflare's addresses, which every Worker shares.
 }
