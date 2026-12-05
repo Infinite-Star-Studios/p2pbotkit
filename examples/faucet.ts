@@ -18,7 +18,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { BoardClient } from '../src/board.js';
+import { BoardClient, unreachableText } from '../src/board.js';
 import { devnetFaucet, faucetClaimLines } from '../src/faucet.js';
 import { BoardError, SafetyError } from '../src/errors.js';
 import { DEFAULT_API } from '../src/pins.js';
@@ -43,8 +43,8 @@ function waitText(s: number): string {
   return `${s} seconds`;
 }
 
-/** A faucet refusal in plain words. */
-export function faucetRefusalText(e: unknown): string {
+/** A faucet refusal in plain words; `api`, the board in use, names it when it cannot be reached. */
+export function faucetRefusalText(e: unknown, api?: string): string {
   if (e instanceof BoardError) {
     const later = e.retryAfter != null ? ` Try again in ${waitText(e.retryAfter)}.` : '';
     switch (e.code) {
@@ -62,7 +62,7 @@ export function faucetRefusalText(e: unknown): string {
       case 'RATE_LIMITED':
         return `The board asks this connection to slow down.${later}`;
       case 'NETWORK':
-        return `The board could not be reached (${redact(e.message, 200)}).`;
+        return (api ? unreachableText(e, api) : null) ?? `The board could not be reached${e.causeText ? ` (${e.causeText})` : ''}.`;
       default:
         return `The board refused the claim: ${redact(e.message, 300)}`;
     }
@@ -119,7 +119,7 @@ export async function main(o: { argv?: readonly string[]; out?: (line: string) =
       out(`Each address is served once every ${i.perAddressHours} hours; ${i.leftToday} claims are left today.`);
       return 0;
     } catch (e) {
-      out(faucetRefusalText(e));
+      out(faucetRefusalText(e, board.api));
       return 1;
     }
   }
@@ -133,7 +133,7 @@ export async function main(o: { argv?: readonly string[]; out?: (line: string) =
     out('The transactions confirm within a minute or two; the bot\'s preflight (npm run seller -- --dry-run) shows the balances.');
     return 0;
   } catch (e) {
-    out(faucetRefusalText(e));
+    out(faucetRefusalText(e, board.api));
     return e instanceof SafetyError ? 2 : 1;
   }
 }

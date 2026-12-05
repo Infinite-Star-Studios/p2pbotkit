@@ -35,7 +35,7 @@ import { SafetyError, SAFETY } from './errors.js';
 import { redactedLog, errorText, redact, type LogFn } from './redact.js';
 import { loadKeys, readSecretFile, knownRoleProblem, type LoadedKeys } from './keys.js';
 import { openStore, type KitStore } from './store.js';
-import { BoardClient, BoardSession, sleep as realSleep, type SleepFn } from './board.js';
+import { BoardClient, BoardSession, sleep as realSleep, unreachableText, type SleepFn } from './board.js';
 import { devnetFaucet, type FaucetOutcome } from './faucet.js';
 import { phaRpc, PhaReader, balanceOf, type PhaRpc } from './pha.js';
 import { baseClient, BaseReader, type BaseClient } from './base.js';
@@ -390,6 +390,8 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
   } catch { /* reported by the clock item */ }
   const clock = await checks.chainClock(x.deps);
   add('clock', clock.ok ? null : clock.problem, `This machine's clock is within ${CLOCK_SKEW_MAX / 60} minutes of Base's newest block.`);
+  // A board this machine cannot reach at all is said once, in one sentence; /me is then not asked.
+  let boardDown = false;
   try {
     const c = await x.board.config(SETUP_CALL);
     if (!c.enabled) fail('board', `P2P is off on ${x.network} at this board.`);
@@ -397,9 +399,13 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
     const role = knownRoleProblem(x.keys.address, keeperForbid(c));
     if (role) fail('keys', role, SAFETY.KEY_ROLE);
   } catch (e) {
-    fail('board', `Could not read the board's /config (${errorText(e)}).`);
+    const down = unreachableText(e, x.board.api);
+    boardDown = down !== null;
+    fail('board', down ?? `Could not read the board's /config (${errorText(e)}).`);
   }
-  if (x.board.keyed) {
+  if (x.board.keyed && boardDown) {
+    fail('api key', 'Not read: this machine cannot reach the board (see the board item).');
+  } else if (x.board.keyed) {
     try {
       const me = await x.board.me(SETUP_CALL);
       const paused = [me.noShows.taker.pausedUntil, me.noShows.maker.pausedUntil].filter((v): v is number => v != null && v * 1000 > x.now());
@@ -422,7 +428,7 @@ export type { Policy, ResolvedPolicy, StepResult, StepAction, StepOutcome, Claim
 export { Taker, planFill, MAX_LEGS, MAX_TAKES } from './flows/taker.js';
 export { InstantSeller } from './flows/instant.js';
 export type { FillLeg, FillPlan } from './flows/taker.js';
-export { BoardClient, BoardSession, OfferPoller, TradePoller, CreateError, BOARD_ERRORS, retryRuleOf } from './board.js';
+export { BoardClient, BoardSession, OfferPoller, TradePoller, CreateError, BOARD_ERRORS, retryRuleOf, unreachableText } from './board.js';
 export { devnetFaucet, faucetClaimLines } from './faucet.js';
 export type { FaucetOutcome, FaucetClaim } from './faucet.js';
 export { SafetyError, BoardError, SAFETY, isSafetyError, isBoardError } from './errors.js';

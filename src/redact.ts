@@ -23,6 +23,11 @@
  *     readable.
  *
  * Addresses (P2K…, 0x + 40 hex), amounts, ids, codes and words stay.
+ *
+ * fetchCause() says why a request got no answer (Node's code and message
+ * under fetch's "fetch failed", redacted and cut short), so a message names
+ * the cause instead of dropping it; errorText() adds it to an error's words.
+ *
  * No imports: the error classes and every other module use this one.
  */
 
@@ -83,18 +88,114 @@ export function redact(text: unknown, max: number = REDACT_MAX): string {
   return s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s;
 }
 
+// ── Why a request got no answer ─────────────────────────────────────────────
+
+/** The longest message a cause keeps (fetchCause), characters. */
+export const CAUSE_MAX = 120;
+/** An error code as Node, undici and OpenSSL write it: ENOTFOUND, ECONNREFUSED, UND_ERR_CONNECT_TIMEOUT, CERT_HAS_EXPIRED. */
+const NODE_CODE = /^[A-Z][A-Z0-9_]{1,63}$/;
+/** Certificate codes that mean "not valid at this machine's time": this machine's clock may be what is wrong. */
+const CLOCK_CODES: ReadonlySet<string> = new Set(['CERT_NOT_YET_VALID', 'CERT_HAS_EXPIRED']);
+/** fetch's own words when it puts the reason in `cause`: "fetch failed", or "terminated" for an answer cut off. */
+const FETCH_WRAPPER = /^(fetch failed|terminated)$/i;
+
+type ErrorLike = { code?: unknown; message?: unknown; shortMessage?: unknown; cause?: unknown; errors?: unknown };
+
+/** An error's own words: viem's short message, else the first line of its message; for an AggregateError, the errors it holds. */
+function ownWords(x: ErrorLike, inner = false): string {
+  const short = typeof x.shortMessage === 'string' ? x.shortMessage.trim() : '';
+  const first = typeof x.message === 'string' ? (x.message.split('\n')[0] ?? '').trim() : '';
+  if (short || first) return short || first;
+  if (inner || !Array.isArray(x.errors)) return '';
+  // A connection refused at every address of a host: Node's AggregateError has no message of its own.
+  const words = x.errors.map((y) => (y && typeof y === 'object' ? ownWords(y as ErrorLike, true) : '')).filter(Boolean);
+  return [...new Set(words)].slice(0, 3).join('; ');
+}
+
+/**
+ * The cause of an error (e, then e.cause, at most 8 deep): the deepest one
+ * with a code as Node writes it; else the reason under fetch's own "fetch
+ * failed" (a redirect refused, a port fetch does not use); else the error's
+ * own words, unless they are only fetch's. Its code, its words (redacted,
+ * cut to CAUSE_MAX) and whether it lies under `e` rather than being `e`
+ * itself; null when there is nothing to add.
+ */
+function causeOf(e: unknown): { code: string; words: string; under: boolean } | null {
+  if (typeof e === 'string') {
+    const words = redact(e, CAUSE_MAX).replace(/\.$/, '');
+    return words ? { code: '', words, under: false } : null;
+  }
+  const chain: ErrorLike[] = [];
+  for (let x: unknown = e; x && typeof x === 'object' && chain.length < 8 && !chain.includes(x as ErrorLike); x = (x as ErrorLike).cause) chain.push(x as ErrorLike);
+  if (!chain.length) return null;
+  let at = -1;
+  for (let i = chain.length - 1; i >= 0 && at < 0; i--) if (typeof chain[i]!.code === 'string' && NODE_CODE.test(chain[i]!.code as string)) at = i;
+  if (at < 0) {
+    const wrapper = chain.findIndex((x) => typeof x.message === 'string' && FETCH_WRAPPER.test(x.message.trim()));
+    if (wrapper >= 0 && wrapper < chain.length - 1) at = chain.length - 1;
+    else if (wrapper !== 0) at = 0;
+    else return null;
+  }
+  const x = chain[at]!;
+  const code = typeof x.code === 'string' && NODE_CODE.test(x.code) ? redact(x.code, 64) : '';
+  let words = ownWords(x);
+  if (code && (words === code || words.startsWith(`${code}:`))) words = words.slice(code.length + 1).trim();
+  words = redact(words, CAUSE_MAX).replace(/\.$/, '');
+  return code || words ? { code, words, under: at > 0 } : null;
+}
+
+/** A cause as text: "CODE: words", and the clock hint for a certificate that is not valid at this machine's time. */
+function causeLine(c: { code: string; words: string }): string {
+  const text = c.code && c.words ? `${c.code}: ${c.words}` : c.code || c.words;
+  return CLOCK_CODES.has(c.code) ? `${text}; this machine's clock may be wrong, check it with date -u` : text;
+}
+
+/**
+ * Why a request got no answer, as Node tells it, in a few words for a log
+ * line or a message: the code and the message of the error under fetch's
+ * "fetch failed", such as `ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc`
+ * (an error without one: its own words). The message is cut to about 120
+ * characters and redacted, so no URL query, header, API key or token gets
+ * through. A certificate that is not valid at this machine's time
+ * (CERT_NOT_YET_VALID, CERT_HAS_EXPIRED) adds that the clock may be wrong.
+ * Empty when the error says no more than "fetch failed".
+ */
+export function fetchCause(e: unknown): string {
+  const c = causeOf(e);
+  return c ? causeLine(c) : '';
+}
+
+/**
+ * `text`, an error's own short words, with the cause of a request that got
+ * no answer when the error holds one under it and `text` does not say it
+ * already: "HTTP request failed (ECONNREFUSED: connect ECONNREFUSED
+ * 127.0.0.1:8545)". Otherwise `text` as it is.
+ */
+export function withCause(text: string, e: unknown): string {
+  const c = causeOf(e);
+  if (!c || !c.under || text.includes(c.words || c.code)) return text;
+  return `${text.replace(/\.$/, '')} (${causeLine(c)})`;
+}
+
+/** "timed out after 15 s": a wait of `ms` that ran out, for a message. */
+export function timedOutText(ms: number): string {
+  const s = ms / 1000;
+  return `timed out after ${ms >= 1000 ? `${Number.isInteger(s) ? s : s.toFixed(1)} s` : `${Math.max(0, Math.round(ms))} ms`}`;
+}
+
 /**
  * The safest short text of an error from viem, the Phantasma SDK, node or
  * anything else: viem's short message when there is one (its long message
- * carries the request, and a claim's request carries the secret), then
- * redact().
+ * carries the request, and a claim's request carries the secret), with the
+ * cause of a request that got no answer (withCause), then redact().
  */
 export function errorText(e: unknown, max: number = 300): string {
   if (e && typeof e === 'object') {
     const o = e as { shortMessage?: unknown; message?: unknown; name?: unknown };
-    if (typeof o.shortMessage === 'string' && o.shortMessage) return redact(o.shortMessage, max);
-    if (typeof o.message === 'string' && o.message) return redact(o.message, max);
-    if (typeof o.name === 'string') return redact(o.name, max);
+    const own = typeof o.shortMessage === 'string' && o.shortMessage ? o.shortMessage
+      : typeof o.message === 'string' && o.message ? o.message
+      : typeof o.name === 'string' ? o.name : null;
+    if (own !== null) return redact(withCause(redact(own, max), e), max);
   }
   return redact(e, max);
 }

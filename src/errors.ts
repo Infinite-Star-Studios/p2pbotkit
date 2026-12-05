@@ -9,7 +9,8 @@
  * BoardError: the P2P board answered with an error body (build spec section
  * 2.1.2), or did not answer. `retryable` says whether the identical request
  * may succeed later; `retryAfter` is the wait in seconds when the board gave
- * one; `reason` separates the meanings of an overloaded code (section 2.6).
+ * one; `reason` separates the meanings of an overloaded code (section 2.6);
+ * `causeText` says why there was no answer (code NETWORK).
  *
  * Every message is redacted when the error is made, so neither class can
  * carry a key, a token or a secret into a log or a crash report.
@@ -75,15 +76,22 @@ export class SafetyError extends Error {
   }
 }
 
-/** The board answered with an error (or did not answer: code 'NETWORK', status 0). */
+/** The board answered with an error (or did not answer: code 'NETWORK', status 0, and `causeText` says why). */
 export class BoardError extends Error {
   readonly code: string;
   readonly status: number;
   readonly retryable: boolean;
   readonly retryAfter: number | null;
   readonly reason: string | null;
+  /**
+   * Why there was no answer (code NETWORK), in a few redacted words: Node's
+   * code and message (`ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc`)
+   * or the wait that ran out. The message ends with it too. Null when
+   * nothing more is known, and for an answer.
+   */
+  readonly causeText: string | null;
 
-  constructor(code: string, status: number, retryable: boolean, retryAfter: number | null = null, reason: string | null = null, message?: string) {
+  constructor(code: string, status: number, retryable: boolean, retryAfter: number | null = null, reason: string | null = null, message?: string, causeText: string | null = null) {
     const c = redact(code, 64);
     super(redact(message ? `${c}: ${message}` : c));
     this.name = 'BoardError';
@@ -92,6 +100,7 @@ export class BoardError extends Error {
     this.retryable = retryable === true;
     this.retryAfter = typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.floor(retryAfter) : null;
     this.reason = typeof reason === 'string' && reason ? redact(reason, 64) : null;
+    this.causeText = typeof causeText === 'string' && causeText ? redact(causeText, 300) : null;
   }
 }
 
