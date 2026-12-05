@@ -239,6 +239,24 @@ keep). npm also keeps a copy of the packages in its cache (`~/.npm`, about
   24 hours and each connection at most 3 times a day (the first start uses
   two, one per bot), with hourly and daily limits for everyone. Its message
   says when to try again.
+- **"This machine cannot reach the board at ...":** the start-up checks
+  (and `sh start.sh dry-run`) got no answer at all from the board at the
+  address they name, and the words in parentheses say why. Check that this
+  machine reaches that address (a browser, or `curl`, on the same machine
+  and network). On a network that reaches the internet only through a
+  proxy, see "Behind a proxy" below.
+- **`NETWORK` with a cause**, for example `NETWORK: Could not reach the
+  board (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc)`: a request
+  got no answer, and the words in parentheses are why, as Node told it.
+  `ENOTFOUND` or `EAI_AGAIN`: this machine cannot look the name up (DNS).
+  `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENETUNREACH` or
+  `UND_ERR_CONNECT_TIMEOUT`: the connection was refused, cut or never made
+  (no internet, a firewall, a proxy). `CERT_NOT_YET_VALID` or
+  `CERT_HAS_EXPIRED`: this machine's clock may be wrong; compare `date -u`
+  with the real time. `timed out after 15 s`: the board did not answer in
+  time. The kit has already sent the request again, up to 5 times. The
+  Phantasma and Base RPCs say why the same way (`no answer (...)`,
+  `HTTP request failed (...)`).
 - **Behind a proxy:** when `HTTPS_PROXY` is set, `start.sh` also sets
   `NODE_USE_ENV_PROXY=1`, which Node needs to use it (Node 22.21 or later;
   "Behind a proxy" below).
@@ -634,9 +652,15 @@ and network: `KEY_FILE`, `KEY_FILE_MODE`, `STORE_LOCKED`, `STORE_KEY`,
 `StepResult` with `outcome: 'refused'`, its `code` and its `retry` flag.
 
 The board's refusals are a `BoardError { code, status, retryable,
-retryAfter, reason }` with the board's codes (see
+retryAfter, reason, causeText }` with the board's codes (see
 https://apiops.saturnx.cc/llms/p2p.txt). Code `NETWORK` with status 0 means
-the board did not answer.
+the board did not answer. Its message then ends with why, as Node told it
+(`NETWORK: Could not reach the board (ENOTFOUND: getaddrinfo ENOTFOUND
+apiops.saturnx.cc)`), redacted and cut short, and `causeText` holds that
+cause alone (null when nothing more is known). `unreachableText(e,
+kit.board.api)` words such an error as one sentence for people, with the
+board's address and a pointer to "Behind a proxy", and gives null for any
+other error.
 
 The kit has already retried what can be retried: up to 5 times, waiting as
 long as the board asks, at most 60 seconds (`take`, `postOffer`, `buyUpTo`

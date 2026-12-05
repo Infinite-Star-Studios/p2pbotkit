@@ -1052,6 +1052,7 @@ class FakeKit {
   }
 
   readonly board = {
+    api: 'https://apiops.saturnx.cc',
     offers: async (): Promise<Offer[]> => [],
     recent: async () => ({ trades: [], next: null }),
     reference: async () => { throw new Error('no reference on the fake kit'); }
@@ -1985,6 +1986,33 @@ describe('--dry-run', () => {
     assert.match(text, /Calibration: that level is 100\.2% of the reference price of RA \(\$2\.0000, via_soul\)\./);
     assert.match(text, /Dry run done: nothing was sent \(board writes refused: 0, chain sends refused: 0\)\./);
     assertNoSecrets(out.lines, await keyMaterial([k!.phaFile, k!.baseFile]));
+  });
+
+  test('a board this machine cannot reach: the preflight and the board lines say so in one sentence, with its address and why; the later reads are not sent', async () => {
+    const w = world();
+    const cwd = await tempDir();
+    const [k] = await makeKeyPairs(join(cwd, 'keys'), ['seller']);
+    w.board.credit(k!.pha, k!.base);
+    const asked: string[] = [];
+    const down = (async (u: string | URL | Request) => {
+      asked.push(new URL(String(u)).pathname);
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND apiops.saturnx.cc'), { code: 'ENOTFOUND' }) });
+    }) as typeof fetch;
+    const out = sink();
+    const code = await drive(w.vt, runBot({ role: 'seller', argv: ['--dry-run'], cwd, env: {}, out: out.out, internals: { ...internalsOf(w), fetch: down }, signals: new EventEmitter() }));
+    const text = out.lines.join('\n');
+    const sentence = 'This machine cannot reach the board at https://apiops.saturnx.cc (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc): check its internet connection, and if it reaches the internet only through a proxy, see "Behind a proxy" in README.md.';
+    assert.equal(code, 1, text);
+    assert.ok(out.lines.some((l) => l.endsWith(`] preflight FAIL board: ${sentence}`)), text);
+    assert.equal(out.lines.filter((l) => l.endsWith(`] Board: ${sentence}`)).length, 1, text);
+    assert.doesNotMatch(text, /Board: the (offers|feed|reference price) could not be read/);
+    // The retry lines carry the cause; the offers are asked as before (6 sends), then the board is not asked again.
+    assert.match(text, /board: GET \/v1\/p2p\/offers failed \(NETWORK, ENOTFOUND: getaddrinfo ENOTFOUND apiops\.saturnx\.cc\); sending it again in \d+\.\d s \(retry 1 of 5\)/);
+    assert.equal(asked.filter((p) => p === '/v1/p2p/offers').length, 6);
+    assert.ok(!asked.includes('/v1/p2p/recent') && !asked.includes('/v1/prices/reference'), asked.join(', '));
+    assert.match(text, /Would list: sell 30 TAZ \(1 to 5 per trade\) at 1\.08 mUSDC\./, 'the plan is still printed');
+    assert.match(text, /Dry run done: nothing was sent \(board writes refused: 0, chain sends refused: 0\)\./);
+    assert.match(text, /A real start would stop here: board \(above\)\./);
   });
 
   test('the calibration compares the two tokens in RA terms; a level far from a via-SOUL reference is information, far from a P2P one it asks to recalibrate', async () => {

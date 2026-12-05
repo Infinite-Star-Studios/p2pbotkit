@@ -13,7 +13,10 @@
  *     when the board names no wait), at most 5 times. An error body without
  *     `retryable` (a board from before wave B) follows the table of section
  *     2.6 (BOARD_ERRORS). PRICE_CHANGED and IDEMPOTENCY_MISMATCH are never
- *     sent again.
+ *     sent again. A request that got no answer is a BoardError NETWORK that
+ *     says why, as does its retry log line: Node's code and message (DNS,
+ *     a refused connection, a certificate), redacted, or the wait that ran
+ *     out (causeText; unreachableText words it for people).
  *   - Creates (offers and takes) always carry a client token hash (section
  *     2.1.4). A create whose answer was lost (no answer, or a 5xx) is sent
  *     again only to a board that keeps client hashes (keepsHashes(): it
@@ -58,7 +61,7 @@
  * from that answer's server time.
  */
 import { BoardError, SafetyError, SAFETY } from './errors.js';
-import { redactedLog, type LogFn } from './redact.js';
+import { fetchCause, redact, redactedLog, timedOutText, type LogFn } from './redact.js';
 import { TOKEN_RE, isHex32, newControlToken, tokenHashOf } from './codec.js';
 import { DEFAULT_API, tokenOf, isContractName } from './pins.js';
 import { TRADE_STATUSES, evmLower, isPhaAddress, tradeMismatch, usdcFor } from './rules.js';
@@ -200,6 +203,18 @@ export function outcomeUnknown(e: unknown): boolean {
 }
 
 /**
+ * A request that got no answer from the board at all (code NETWORK), in one
+ * plain sentence for people: this machine cannot reach the board at `api`
+ * (the API base in use), why (Node's cause, or the wait that ran out), and
+ * where to look next. Null for any other error: the board answered.
+ */
+export function unreachableText(e: unknown, api: string): string | null {
+  if (!(e instanceof BoardError) || e.code !== 'NETWORK') return null;
+  const why = e.causeText ? ` (${e.causeText})` : '';
+  return `This machine cannot reach the board at ${redact(api, 200)}${why}: check its internet connection, and if it reaches the internet only through a proxy, see "Behind a proxy" in README.md.`;
+}
+
+/**
  * A create (an offer or a take) that failed. `mayExist`: a send of it got no
  * answer, or a server error, or an answer the kit cannot read, so the board
  * may have made the row all the same; the store keeps its pending entry, and
@@ -215,7 +230,7 @@ export class CreateError extends BoardError {
 
   constructor(from: BoardError, o: { kind: 'offer' | 'take'; tokenHash: string; mayExist: boolean; created?: { id: number; token: string | null } | null }) {
     const prefix = `${from.code}: `;
-    super(from.code, from.status, from.retryable, from.retryAfter, from.reason, from.message.startsWith(prefix) ? from.message.slice(prefix.length) : from.message);
+    super(from.code, from.status, from.retryable, from.retryAfter, from.reason, from.message.startsWith(prefix) ? from.message.slice(prefix.length) : from.message, from.causeText);
     this.name = 'CreateError';
     this.kind = o.kind;
     this.tokenHash = o.tokenHash;
@@ -630,7 +645,8 @@ export class BoardClient {
     if (signal?.aborted) throw aborted();
     const ctl = new AbortController();
     const stop = () => ctl.abort();
-    const timer = setTimeout(stop, req.timeoutMs ?? this.#timeoutMs);
+    const limit = req.timeoutMs ?? this.#timeoutMs;
+    const timer = setTimeout(stop, limit);
     signal?.addEventListener('abort', stop, { once: true });
     let res: Response;
     let text: string;
@@ -640,9 +656,13 @@ export class BoardClient {
         body: req.body === undefined ? undefined : JSON.stringify(req.body)
       });
       text = await res.text();
-    } catch {
+    } catch (e) {
       if (signal?.aborted) throw aborted();
-      throw new BoardError('NETWORK', 0, true, null, null, ctl.signal.aborted ? 'The board did not answer in time' : 'Could not reach the board');
+      // No answer: still NETWORK (and retried as before), now with why, as Node told it, or the wait that ran out.
+      const late = ctl.signal.aborted;
+      const why = late ? timedOutText(limit) : fetchCause(e);
+      const what = late ? 'The board did not answer in time' : 'Could not reach the board';
+      throw new BoardError('NETWORK', 0, true, null, null, why ? `${what} (${why})` : what, why || null);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
@@ -695,7 +715,7 @@ export class BoardClient {
         const ms = i < retries ? this.#delayOf(last, i, p) : null;
         if (ms == null) throw last;
         i++;
-        this.#log(`board: ${what} failed (${last.code}${last.status ? `, ${last.status}` : ''}); sending it again in ${(ms / 1000).toFixed(1)} s (retry ${i} of ${retries})`);
+        this.#log(`board: ${what} failed (${last.code}${last.status ? `, ${last.status}` : ''}${last.causeText ? `, ${last.causeText}` : ''}); sending it again in ${(ms / 1000).toFixed(1)} s (retry ${i} of ${retries})`);
         await this.#sleep(ms, p.signal);
         if (p.signal?.aborted) throw aborted();
         if (!unknown || resend === 'always') break;

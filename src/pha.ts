@@ -26,7 +26,7 @@ import { SafetyError, SAFETY } from './errors.js';
 import { hexToDecimal, decimalToHex, isHex32 } from './codec.js';
 import { tokenOf, isContractName, p2pConfig, phaRpcProblem, PHA_LOCK_GAS, type P2PNetConfig } from './pins.js';
 import { openCapText, tokenOffText, symName, type PhaLock } from './rules.js';
-import { redact } from './redact.js';
+import { fetchCause, redact, timedOutText } from './redact.js';
 import type { Network } from './types.js';
 
 // ── The transport ───────────────────────────────────────────────────────────
@@ -93,7 +93,9 @@ export interface PhaRpcOptions {
  * The network's Phantasma node over JSON-RPC. Refuses (RPC_NOT_ALLOWED) an
  * RPC whose host is not on the network's allowlist, before any request, and
  * refuses every redirect (a request never leaves that host). Error messages
- * are redacted: a node may echo a script or a transaction.
+ * are redacted: a node may echo a script or a transaction. A request that
+ * got no answer says why: "Phantasma getAccount: no answer (ENOTFOUND:
+ * getaddrinfo ENOTFOUND …)", or the timeout that ran out.
  */
 export function phaRpc(network: Network, o: PhaRpcOptions = {}): PhaRpc {
   const cfg = p2pConfig(network);
@@ -109,6 +111,7 @@ export function phaRpc(network: Network, o: PhaRpcOptions = {}): PhaRpc {
   /** One JSON-RPC call: its `result`, or a throw with the node's (redacted) error. */
   async function call(method: string, params: unknown[]): Promise<unknown> {
     let res: Response;
+    let text = '';
     try {
       res = await doFetch(url, {
         method: 'POST',
@@ -119,13 +122,15 @@ export function phaRpc(network: Network, o: PhaRpcOptions = {}): PhaRpc {
         // never followed (a 307 or 308 would carry the body, a signed escrow transaction, along).
         redirect: 'error'
       });
+      // Read here too: an answer cut off, or one still arriving when the time runs out, is no answer.
+      if (res.ok) text = await res.text();
     } catch (e) {
-      throw new Error(`Phantasma ${method}: no answer (${redact((e as Error)?.name ?? 'error', 60)})`);
+      throw new Error(`Phantasma ${method}: no answer (${noAnswerWhy(e, timeoutMs)})`);
     }
     if (!res.ok) throw new Error(`Phantasma ${method}: HTTP ${res.status}`);
     let body: { result?: unknown; error?: unknown };
     try {
-      body = (await res.json()) as typeof body;
+      body = JSON.parse(text) as typeof body;
     } catch {
       throw new Error(`Phantasma ${method}: the answer is not JSON`);
     }
@@ -186,6 +191,17 @@ export function phaRpc(network: Network, o: PhaRpcOptions = {}): PhaRpc {
       return { state: t.state, reason: redact(String(t.debugComment ?? ''), 300) };
     }
   };
+}
+
+/**
+ * Why a Phantasma request got no answer: the wait that ran out (the
+ * request's timeout signal), else Node's cause (fetchCause: its code and a
+ * short, redacted message), else the error's name.
+ */
+function noAnswerWhy(e: unknown, timeoutMs: number): string {
+  const name = (e as { name?: unknown } | null)?.name;
+  if (name === 'TimeoutError' || name === 'AbortError') return timedOutText(timeoutMs);
+  return fetchCause(e) || redact(typeof name === 'string' && name ? name : 'error', 60);
 }
 
 /** A JSON-RPC error answered by the node (its message redacted). */
