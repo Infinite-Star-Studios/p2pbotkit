@@ -185,7 +185,9 @@ chain, the preflight), then reads the board (its open offers, the feed of done
 trades, the reference price) and prints what it would list and take. It sends
 nothing: its board calls can only be GETs, its chain transports refuse every
 send, and its closing lines count the writes and sends it refused (always 0)
-and name any check a real start would stop on.
+and name any check a real start would stop on. When a board read gets no
+answer, it says what happened in one sentence and skips the board reads after
+it.
 
 ## Stopping, restarting
 

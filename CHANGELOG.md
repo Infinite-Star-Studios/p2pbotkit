@@ -30,14 +30,20 @@ setting changes.
   half way now counts as no answer instead of "not JSON". So do the Base
   RPC (`HTTP request failed (ECONNREFUSED: ...)`, also in the chain id
   check at start and in the read right before a send) and the devnet
-  faucet's "asking again" line.
+  faucet's "asking again" line. The cause is only ever Node's own error:
+  an RPC's own error answer, which may echo its URL or key, adds nothing.
 - `preflight()`'s `board` item, the example bots' dry run and the faucet
-  script say a board this machine cannot reach in one sentence, with the
-  board's address and the cause, and point to "Behind a proxy" in
-  `README.md`; the new export `unreachableText()` words it. The preflight
-  then does not ask `/me` (its `api key` item points to the `board` item),
-  and the dry run does not read the feed or the reference price once the
-  offers got no answer.
+  script say a request that got no answer in one sentence, with the board's
+  address and the cause; the new export `unreachableText()` words it, and
+  the new `BoardError.noAnswer` says what kind of no answer it was. Only no
+  connection (DNS, a connection refused or reset, a certificate) says that
+  this machine cannot reach the board and points to "Behind a proxy" in
+  `README.md`. A wait that ran out says that the board did not answer in
+  time (it may be busy), a redirect the kit refused says to check the `api`
+  setting, and an answer cut off part way says so. The preflight then does
+  not ask `/me` (its `api key` item points to the `board` item), and the dry
+  run does not read the feed or the reference price once the offers got no
+  answer.
 
 ## 0.3.1 (21 November 2026)
 

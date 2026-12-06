@@ -10,7 +10,8 @@
  * 2.1.2), or did not answer. `retryable` says whether the identical request
  * may succeed later; `retryAfter` is the wait in seconds when the board gave
  * one; `reason` separates the meanings of an overloaded code (section 2.6);
- * `causeText` says why there was no answer (code NETWORK).
+ * `causeText` says why there was no answer (code NETWORK), and `noAnswer`
+ * what kind of no answer it was.
  *
  * Every message is redacted when the error is made, so neither class can
  * carry a key, a token or a secret into a log or a crash report.
@@ -76,7 +77,18 @@ export class SafetyError extends Error {
   }
 }
 
-/** The board answered with an error (or did not answer: code 'NETWORK', status 0, and `causeText` says why). */
+/**
+ * What kind of no answer a BoardError NETWORK was: 'connect', no connection
+ * to the board (a name not found, a connection refused, reset or never made,
+ * a certificate refused); 'timeout', the wait for one send ran out;
+ * 'redirect', the address answered with a redirect, which the kit does not
+ * follow; 'cut', an answer began and was cut off part way.
+ */
+export type NoAnswer = 'connect' | 'timeout' | 'redirect' | 'cut';
+
+const NO_ANSWERS: ReadonlySet<unknown> = new Set<NoAnswer>(['connect', 'timeout', 'redirect', 'cut']);
+
+/** The board answered with an error (or did not answer: code 'NETWORK', status 0, `causeText` says why and `noAnswer` what kind). */
 export class BoardError extends Error {
   readonly code: string;
   readonly status: number;
@@ -90,8 +102,14 @@ export class BoardError extends Error {
    * nothing more is known, and for an answer.
    */
   readonly causeText: string | null;
+  /**
+   * What kind of no answer it was (code NETWORK; see NoAnswer), so a
+   * sentence for people can say what happened (unreachableText). Null for an
+   * answer, and for a NETWORK error made without one.
+   */
+  readonly noAnswer: NoAnswer | null;
 
-  constructor(code: string, status: number, retryable: boolean, retryAfter: number | null = null, reason: string | null = null, message?: string, causeText: string | null = null) {
+  constructor(code: string, status: number, retryable: boolean, retryAfter: number | null = null, reason: string | null = null, message?: string, causeText: string | null = null, noAnswer: NoAnswer | null = null) {
     const c = redact(code, 64);
     super(redact(message ? `${c}: ${message}` : c));
     this.name = 'BoardError';
@@ -101,6 +119,7 @@ export class BoardError extends Error {
     this.retryAfter = typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.floor(retryAfter) : null;
     this.reason = typeof reason === 'string' && reason ? redact(reason, 64) : null;
     this.causeText = typeof causeText === 'string' && causeText ? redact(causeText, 300) : null;
+    this.noAnswer = NO_ANSWERS.has(noAnswer) ? noAnswer : null;
   }
 }
 

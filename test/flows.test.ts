@@ -1907,6 +1907,29 @@ describe('preflight and the kit object', () => {
     for (const name of ['code pin', 'base chain', 'saturnswap', 'phantasma balance', 'base balance', 'clock']) assert.ok(rep.items.some((i) => i.name === name && i.ok), name);
   });
 
+  test('preflight: a board that does not answer in time says so (it may be busy), not that this machine cannot reach it; /me is not asked', async () => {
+    const w = world();
+    const asked: string[] = [];
+    // A board that never answers: the fetch fails only when the kit's own wait for the send runs out (its signal aborts).
+    const silent = ((u: string | URL | Request, init?: RequestInit) => new Promise<Response>((_ok, fail) => {
+      asked.push(new URL(String(u)).pathname);
+      init?.signal?.addEventListener('abort', () => fail(init.signal?.reason), { once: true });
+    })) as typeof fetch;
+    const h = await kitFor(w, await newBot(w), { apiKey: 'sat_' + 'k'.repeat(20), internals: { fetch: silent, boardTimeoutMs: 20 } });
+    assert.ok(h.logs.some((l) => l.includes('board: GET /v1/p2p/config failed (NETWORK, timed out after 20 ms); sending it again')), h.logs.join('\n'));
+    asked.length = 0;
+    const rep = await h.kit.preflight();
+    assert.equal(rep.ok, false);
+    const board = rep.items.find((i) => i.name === 'board');
+    assert.deepEqual(board, {
+      name: 'board', ok: false,
+      text: 'The board at http://127.0.0.1:9 did not answer in time (timed out after 20 ms): it may be busy, or this machine\'s network may be slow; try again in a few minutes.'
+    });
+    assert.doesNotMatch(board?.text ?? '', /cannot reach|proxy/);
+    assert.deepEqual(rep.items.find((i) => i.name === 'api key'), { name: 'api key', ok: false, text: 'Not read: the board did not answer in time (see the board item).' });
+    assert.deepEqual(asked, ['/v1/p2p/config', '/v1/p2p/config', '/v1/p2p/config'], '/config sent 3 times, as before (2 retries); /me not asked');
+  });
+
   test('run() twice at once, and close() while running, are refused; close() after run() ends releases the data directory', async () => {
     const w = world();
     const bot = await newBot(w);

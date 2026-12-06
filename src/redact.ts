@@ -101,6 +101,15 @@ const FETCH_WRAPPER = /^(fetch failed|terminated)$/i;
 
 type ErrorLike = { code?: unknown; message?: unknown; shortMessage?: unknown; cause?: unknown; errors?: unknown };
 
+/**
+ * An error's code as Node, undici and OpenSSL write it, or ''. Never a viem
+ * error's (one with a short message): viem copies a server's own error code
+ * onto its error, and that server's words are not Node's cause.
+ */
+function nodeCode(x: ErrorLike): string {
+  return typeof x.shortMessage !== 'string' && typeof x.code === 'string' && NODE_CODE.test(x.code) ? x.code : '';
+}
+
 /** An error's own words: viem's short message, else the first line of its message; for an AggregateError, the errors it holds. */
 function ownWords(x: ErrorLike, inner = false): string {
   const short = typeof x.shortMessage === 'string' ? x.shortMessage.trim() : '';
@@ -108,40 +117,47 @@ function ownWords(x: ErrorLike, inner = false): string {
   if (short || first) return short || first;
   if (inner || !Array.isArray(x.errors)) return '';
   // A connection refused at every address of a host: Node's AggregateError has no message of its own.
-  const words = x.errors.map((y) => (y && typeof y === 'object' ? ownWords(y as ErrorLike, true) : '')).filter(Boolean);
+  const words = x.errors.map((y) => (y instanceof Error ? ownWords(y, true) : '')).filter(Boolean);
   return [...new Set(words)].slice(0, 3).join('; ');
 }
 
 /**
- * The cause of an error (e, then e.cause, at most 8 deep): the deepest one
- * with a code as Node writes it; else the reason under fetch's own "fetch
- * failed" (a redirect refused, a port fetch does not use); else the error's
- * own words, unless they are only fetch's. Its code, its words (redacted,
- * cut to CAUSE_MAX) and whether it lies under `e` rather than being `e`
- * itself; null when there is nothing to add.
+ * The cause of an error (e, then e.cause, at most 8 deep, real errors only:
+ * a server's own JSON error object, which viem keeps as `cause`, is never
+ * read): the deepest one with a code as Node writes it; else the reason under
+ * fetch's own "fetch failed" (a redirect refused, a port fetch does not use);
+ * else the error's own words, unless they are only fetch's. Its code, its
+ * words (redacted, cut to CAUSE_MAX) and whether it lies under `e` rather
+ * than being `e` itself; null when there is nothing to add, and for a value
+ * whose properties throw when read (a getter, a revoked Proxy).
  */
 function causeOf(e: unknown): { code: string; words: string; under: boolean } | null {
-  if (typeof e === 'string') {
-    const words = redact(e, CAUSE_MAX).replace(/\.$/, '');
-    return words ? { code: '', words, under: false } : null;
+  try {
+    if (typeof e === 'string') {
+      const words = redact(e, CAUSE_MAX).replace(/\.$/, '');
+      return words ? { code: '', words, under: false } : null;
+    }
+    const chain: ErrorLike[] = [];
+    for (let x: unknown = e; x instanceof Error && chain.length < 8 && !chain.includes(x); x = (x as ErrorLike).cause) chain.push(x);
+    if (!chain.length) return null;
+    let at = -1;
+    for (let i = chain.length - 1; i >= 0 && at < 0; i--) if (nodeCode(chain[i]!)) at = i;
+    if (at < 0) {
+      const wrapper = chain.findIndex((x) => typeof x.message === 'string' && FETCH_WRAPPER.test(x.message.trim()));
+      if (wrapper >= 0 && wrapper < chain.length - 1) at = chain.length - 1;
+      else if (wrapper !== 0) at = 0;
+      else return null;
+    }
+    const x = chain[at]!;
+    const code = redact(nodeCode(x), 64);
+    let words = ownWords(x);
+    if (code && (words === code || words.startsWith(`${code}:`))) words = words.slice(code.length + 1).trim();
+    words = redact(words, CAUSE_MAX).replace(/\.$/, '');
+    return code || words ? { code, words, under: at > 0 } : null;
+  } catch {
+    // A getter or a Proxy that throws: there is nothing to add, and the caller's own words stand.
+    return null;
   }
-  const chain: ErrorLike[] = [];
-  for (let x: unknown = e; x && typeof x === 'object' && chain.length < 8 && !chain.includes(x as ErrorLike); x = (x as ErrorLike).cause) chain.push(x as ErrorLike);
-  if (!chain.length) return null;
-  let at = -1;
-  for (let i = chain.length - 1; i >= 0 && at < 0; i--) if (typeof chain[i]!.code === 'string' && NODE_CODE.test(chain[i]!.code as string)) at = i;
-  if (at < 0) {
-    const wrapper = chain.findIndex((x) => typeof x.message === 'string' && FETCH_WRAPPER.test(x.message.trim()));
-    if (wrapper >= 0 && wrapper < chain.length - 1) at = chain.length - 1;
-    else if (wrapper !== 0) at = 0;
-    else return null;
-  }
-  const x = chain[at]!;
-  const code = typeof x.code === 'string' && NODE_CODE.test(x.code) ? redact(x.code, 64) : '';
-  let words = ownWords(x);
-  if (code && (words === code || words.startsWith(`${code}:`))) words = words.slice(code.length + 1).trim();
-  words = redact(words, CAUSE_MAX).replace(/\.$/, '');
-  return code || words ? { code, words, under: at > 0 } : null;
 }
 
 /** A cause as text: "CODE: words", and the clock hint for a certificate that is not valid at this machine's time. */

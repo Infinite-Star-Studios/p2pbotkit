@@ -10,9 +10,13 @@
  *     valid at this machine's time; nothing more than "fetch failed" adds
  *     nothing;
  *   - the board: NETWORK as before, retried exactly as before, with the
- *     cause in its message, its causeText and its retry log lines; a board
- *     this machine cannot reach, in one plain sentence (unreachableText);
- *   - the Phantasma and Base transports and the devnet faucet the same way.
+ *     cause in its message, its causeText and its retry log lines, and what
+ *     kind of no answer it was (noAnswer); one plain sentence for people
+ *     (unreachableText) that says this machine cannot reach the board only
+ *     when there was no connection;
+ *   - the Phantasma and Base transports and the devnet faucet the same way;
+ *   - a server's own JSON-RPC error is never taken for Node's cause, and a
+ *     thrown value whose properties throw when read adds nothing.
  *
  * The fake fetches throw what Node's fetch throws (the shapes were read from
  * Node 22 and later: the cause is an Error with a string code, or an
@@ -20,16 +24,16 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { TimeoutError } from 'viem';
-import { BoardClient, CreateError, unreachableText } from '../src/board.js';
+import { BoardClient, CreateError, noAnswerWords, unreachableText } from '../src/board.js';
 import { devnetFaucet } from '../src/faucet.js';
 import { phaRpc } from '../src/pha.js';
 import { baseClient, BaseReader, baseErrorText, notSendable, type BaseClient, type PreparedTx } from '../src/base.js';
 import { BoardError } from '../src/errors.js';
-import { errorText, fetchCause, timedOutText, CAUSE_MAX } from '../src/redact.js';
+import { errorText, fetchCause, redact, timedOutText, CAUSE_MAX } from '../src/redact.js';
 import { newControlToken, tokenHashOf } from '../src/codec.js';
 import { main as faucetMain, faucetRefusalText } from '../examples/faucet.js';
 
@@ -99,6 +103,25 @@ async function closedPort(): Promise<number> {
   await new Promise<void>((r) => s.close(() => r()));
   return port;
 }
+
+const listen = (s: Server) => new Promise<number>((r) => s.listen(0, '127.0.0.1', () => r((s.address() as AddressInfo).port)));
+const shut = (s: Server) => new Promise<void>((r) => s.close(() => r()));
+
+/** A server that answers every request with a 308 to a second one, which counts what reaches it. */
+async function redirecting(): Promise<{ from: string; hits: () => number; close: () => Promise<void> }> {
+  let hits = 0;
+  const target = createServer((req, res) => { hits++; req.resume(); res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":{}}'); });
+  const tPort = await listen(target);
+  const origin = createServer((req, res) => { req.resume(); res.writeHead(308, { location: `http://127.0.0.1:${tPort}/v1/p2p/config` }).end(); });
+  const oPort = await listen(origin);
+  return { from: `http://127.0.0.1:${oPort}`, hits: () => hits, close: async () => { await shut(origin); await shut(target); } };
+}
+
+/** An offer to create (its token hash is new each time). */
+const newOffer = () => ({ side: 'sell' as const, symbol: 'TAZ', makerPha: S_P, makerBase: S_B, tazTotal: '30000000000', tazMin: '1000000000', tazMax: '5000000000', price: '1080000', makerTokenHash: tokenHashOf(newControlToken()) });
+
+/** A Base transaction about to be sent (what notSendable reads). */
+const PREPARED = { from: S_B, nonce: 0, maxFeePerGas: 1n } as unknown as PreparedTx;
 
 // ── fetchCause ───────────────────────────────────────────────────────────────
 
@@ -193,13 +216,17 @@ test('the board: an error without a cause keeps the message it had, and the same
 test('the board: the cause is redacted: no query, header, API key or token reaches the message, causeText or the log', async () => {
   const key = 'sat_' + 'Q'.repeat(24);
   const token = newControlToken();
-  // A transport that echoes what it was given (the URL with its query, both headers) in its error.
+  // A transport that echoes what it was given (the URL with its query, both headers, read in any letter case) in its error.
+  const raw: string[] = [];
   const { f } = failing((url, init) => {
-    const h = (init?.headers ?? {}) as Record<string, string>;
-    return new TypeError('fetch failed', { cause: Object.assign(new Error(`${url} X-API-Key: ${h['X-API-Key']} Authorization: ${h.Authorization}`), { code: 'ECONNRESET' }) });
+    const h = new Headers(init?.headers as ConstructorParameters<typeof Headers>[0]);
+    raw.push(`${url} X-API-Key: ${h.get('x-api-key')} Authorization: ${h.get('authorization')}`);
+    return new TypeError('fetch failed', { cause: Object.assign(new Error(raw.at(-1)), { code: 'ECONNRESET' }) });
   });
   const { board, logs } = boardOver(f, { apiKey: key });
   const e = await noAnswer(board.cancel(41, token, { retries: 2 }));
+  assert.equal(raw.length, 3);
+  for (const r of raw) assert.ok(r.includes(key) && r.includes(token) && r.includes('network=devnet'), 'the fake really echoes the API key, the token and the query');
   assert.equal(logs.length, 2);
   assert.match(e.message, /^NETWORK: Could not reach the board \(ECONNRESET: https:\/\/apiops\.saturnx\.cc\/v1\/p2p\/offers\/41\/\S*\?… X-API-Key: <redacted>/);
   for (const text of [e.message, e.causeText ?? '', ...logs]) {
@@ -232,6 +259,93 @@ test('unreachableText: one plain sentence with the board\'s address, the cause a
   assert.equal(unreachableText(new BoardError('INTERNAL', 500, true, 10), API), null, 'the board answered');
   assert.equal(unreachableText(new Error('fetch failed'), API), null);
   assert.match(await readFile(new URL('../README.md', import.meta.url), 'utf8'), /^## Behind a proxy$/m, 'the section it points to');
+});
+
+test('unreachableText: a wait that ran out, a redirect and an answer cut off each say what happened; only no connection says this machine cannot reach the board', async () => {
+  // The wait for one send ran out: the board may be busy; the sentence names the wait.
+  const late = await noAnswer(boardOver(silent().f, { timeoutMs: 20 }).board.config({ retries: 0 }));
+  assert.equal(late.noAnswer, 'timeout');
+  const slow = unreachableText(late, API) ?? '';
+  assert.equal(slow, `The board at ${API} did not answer in time (timed out after 20 ms): it may be busy, or this machine's network may be slow; try again in a few minutes.`);
+  assert.ok(!slow.startsWith('This machine cannot reach'), slow);
+  // A redirect, from a real server over the real fetch: refused, nothing reaches the host it names, and the advice is the api setting.
+  const pair = await redirecting();
+  let moved: BoardError;
+  try {
+    const board = new BoardClient({ network: 'devnet', api: pair.from, sleep: async () => {} });
+    moved = await noAnswer(board.config({ retries: 0 }));
+    assert.equal(moved.message, 'NETWORK: Could not reach the board (unexpected redirect)');
+    assert.equal(moved.noAnswer, 'redirect');
+    const said = unreachableText(moved, board.api) ?? '';
+    assert.equal(said, `The server at ${pair.from} answered with a redirect, which the kit does not follow: check the api setting.`);
+    assert.doesNotMatch(said, /internet|proxy/i);
+    assert.equal(pair.hits(), 0, 'the host the redirect named got nothing');
+  } finally {
+    await pair.close();
+  }
+  // An answer that began (its status came) and was cut off part way.
+  const cutOff = (async () => new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode('{"data":'));
+      c.error(new TypeError('terminated', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) }));
+    }
+  }), { status: 200 })) as typeof fetch;
+  const cut = await noAnswer(boardOver(cutOff).board.config({ retries: 0 }));
+  assert.equal(cut.message, 'NETWORK: Could not reach the board (UND_ERR_SOCKET: other side closed)');
+  assert.equal(cut.noAnswer, 'cut');
+  assert.equal(unreachableText(cut, API), `The board at ${API} began to answer, but the answer was cut off (UND_ERR_SOCKET: other side closed): try again in a few minutes.`);
+  // No connection: the sentence of the tests above.
+  const down = await noAnswer(boardOver(failing(() => notFound()).f).board.config({ retries: 0 }));
+  assert.equal(down.noAnswer, 'connect');
+  // The same kinds in a few words, for a line that points to the sentence (the preflight's api key item).
+  assert.deepEqual([down, late, moved!, cut].map(noAnswerWords), [
+    'this machine cannot reach the board',
+    'the board did not answer in time',
+    'the board\'s address answered with a redirect, which the kit does not follow',
+    'the board\'s answer was cut off part way'
+  ]);
+  assert.equal(noAnswerWords(new BoardError('INTERNAL', 500, true, 10)), null, 'the board answered');
+  // A NETWORK error made without a kind reads as no connection, as before.
+  assert.equal(unreachableText(new BoardError('NETWORK', 0, true), API), `This machine cannot reach the board at ${API}: ${PROXY}`);
+  // A create keeps the kind.
+  const c = await boardOver(silent().f, { timeoutMs: 20 }).board.createOffer(newOffer(), { retries: 0 }).then(() => null, (x: unknown) => x);
+  assert.ok(c instanceof CreateError && c.mayExist && c.noAnswer === 'timeout', String(c));
+  // The faucet script: the same sentence with the board's address, and the same kinds without it.
+  assert.equal(faucetRefusalText(late, API), slow);
+  assert.equal(faucetRefusalText(late), 'The board did not answer in time (timed out after 20 ms).');
+  assert.equal(faucetRefusalText(moved!), 'The board\'s address answered with a redirect, which the kit does not follow.');
+  assert.equal(faucetRefusalText(cut), 'The board\'s answer was cut off part way (UND_ERR_SOCKET: other side closed).');
+});
+
+test('a thrown value whose properties throw when read (a getter, a revoked Proxy) is still no answer: NETWORK, retried as before, and the Base reads keep their sentences', async () => {
+  const odd = (): unknown[] => {
+    const causeGetter = new TypeError('fetch failed');
+    Object.defineProperty(causeGetter, 'cause', { get() { throw new Error('cause getter boom'); } });
+    const inner = new Error('connect ECONNREFUSED 127.0.0.1:443');
+    Object.defineProperty(inner, 'code', { get() { throw new Error('code getter boom'); } });
+    const codeGetter = new TypeError('fetch failed', { cause: inner });
+    const { proxy, revoke } = Proxy.revocable(new TypeError('fetch failed'), {});
+    revoke();
+    return [causeGetter, codeGetter, proxy];
+  };
+  for (const thrown of odd()) {
+    const { f, calls } = failing(() => thrown);
+    const { board, sleeps } = boardOver(f);
+    const e = await noAnswer(board.config());
+    assert.equal(e.message, 'NETWORK: Could not reach the board');
+    assert.equal(calls.length, 6, 'sent 6 times, as for any other no answer');
+    assert.deepEqual(sleeps, BACKOFF);
+    const c = await boardOver(failing(() => thrown).f).board.createOffer(newOffer(), { retries: 0 }).then(() => null, (x: unknown) => x);
+    assert.ok(c instanceof CreateError && c.code === 'NETWORK' && c.mayExist === true, String(c));
+    const reader = new BaseReader({ chainId: async () => { throw thrown; } } as unknown as BaseClient, 'devnet');
+    assert.equal(await reader.chainIdProblem(), 'Could not read the Base RPC\'s chain id.');
+    const before = { block: async () => { throw thrown; }, nonce: async () => 0 } as unknown as BaseClient;
+    assert.equal(await notSendable(before, PREPARED), 'Could not read Base right before sending, so nothing was sent.');
+  }
+  // errorText keeps the error's own words (its message reads; only its cause or a code throws).
+  const [causeGetter, codeGetter] = odd();
+  assert.equal(errorText(causeGetter), 'fetch failed');
+  assert.equal(errorText(codeGetter), 'fetch failed');
 });
 
 // ── Phantasma ────────────────────────────────────────────────────────────────
@@ -270,11 +384,59 @@ test('Base: an RPC that cannot be reached says why in the chain id check, errorT
   assert.equal(await late.chainIdProblem(), 'Could not read the Base RPC\'s chain id (The request took too long to respond).');
   // A read right before a send.
   const down = { block: async () => { throw notFound('sepolia.base.org'); }, nonce: async () => 0 } as unknown as BaseClient;
-  const p = { from: S_B, nonce: 0, maxFeePerGas: 1n } as unknown as PreparedTx;
-  assert.equal(await notSendable(down, p), 'Could not read Base right before sending (ENOTFOUND: getaddrinfo ENOTFOUND sepolia.base.org), so nothing was sent.');
+  assert.equal(await notSendable(down, PREPARED), 'Could not read Base right before sending (ENOTFOUND: getaddrinfo ENOTFOUND sepolia.base.org), so nothing was sent.');
   // An error with no answer missing under it keeps its words as they were.
   const answered = Object.assign(new Error('HTTP request failed.\n\nDetails: fetch failed'), { shortMessage: 'HTTP request failed.', cause: new Error('fetch failed') });
   assert.equal(errorText(answered), 'HTTP request failed.');
+});
+
+test('Base: a server\'s own JSON-RPC error is not Node\'s cause, so an RPC that echoes its key gets it into no message', async () => {
+  const key = 'k3yABCDEFGHIJKLMNOPQRSTUVWXYZ0123';
+  assert.equal(redact(`invalid key ${key} for /v2/${key}`), `invalid key ${key} for /v2/${key}`, 'redact() alone would let this key through');
+  // An RPC that answers 200 with an error of its own: a string code (not JSON-RPC 2.0), or an integer code with a nested cause.
+  const answers = [
+    { code: 'UNAUTHORIZED', message: `invalid key ${key} for /v2/${key}` },
+    { code: -32000, message: 'denied', cause: { code: 'FORBIDDEN', message: `key ${key} refused` } }
+  ];
+  for (const error of answers) {
+    const rpc = createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const one = (r: { id?: unknown }) => ({ jsonrpc: '2.0', id: r.id ?? 1, error });
+        const q = JSON.parse(body) as { id?: unknown } | Array<{ id?: unknown }>;
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(Array.isArray(q) ? q.map(one) : one(q)));
+      });
+    });
+    const port = await listen(rpc);
+    try {
+      const client = baseClient('devnet', { url: `http://127.0.0.1:${port}/v2/${key}`, timeoutMs: 5_000 });
+      const reader = new BaseReader(client, 'devnet');
+      const e = await reader.readSwapParams().then(() => null, (x: unknown) => x);
+      assert.ok(e, 'the read fails');
+      const texts = [await reader.chainIdProblem() ?? '', errorText(e), baseErrorText(e), fetchCause(e), await notSendable(client, PREPARED) ?? ''];
+      for (const t of texts) {
+        assert.ok(t, 'a text');
+        assert.ok(!t.includes(key) && !t.includes('k3yABC'), `no key: ${t}`);
+        assert.doesNotMatch(t, /UNAUTHORIZED|FORBIDDEN|invalid key|refused/, `none of the server's own words: ${t}`);
+      }
+      if (error.code === 'UNAUTHORIZED') {
+        assert.deepEqual(texts, [
+          'Could not read the Base RPC\'s chain id (RPC Request failed).', 'RPC Request failed.', 'RPC Request failed.', 'RPC Request failed',
+          'Could not read Base right before sending (RPC Request failed), so nothing was sent.'
+        ]);
+      }
+    } finally {
+      await shut(rpc);
+    }
+  }
+  // The same rule without a server: an object that is not an Error, as a cause, is never read; nor is a code on a viem error.
+  const plain = new Error('RPC Request failed.', { cause: { code: 'FORBIDDEN', message: `key ${key}` } });
+  assert.equal(errorText(plain), 'RPC Request failed.');
+  assert.equal(fetchCause(plain), 'RPC Request failed');
+  const viemLike = Object.assign(new Error(`RPC Request failed.\n\nDetails: invalid key ${key}`), { shortMessage: 'RPC Request failed.', code: 'UNAUTHORIZED', cause: { code: 'UNAUTHORIZED', message: `invalid key ${key}` } });
+  assert.equal(fetchCause(viemLike), 'RPC Request failed');
+  assert.equal(errorText(viemLike), 'RPC Request failed.');
 });
 
 // ── The devnet faucet ────────────────────────────────────────────────────────
@@ -288,7 +450,7 @@ test('the faucet: its "asking again" lines carry the cause, the same three sends
   const e = await noAnswer(Promise.reject(thrown));
   assert.equal(calls.length, 3, 'a lost answer is asked about twice more, as before');
   assert.deepEqual(logs, [1, 2].map(() => 'faucet: no clear answer (NETWORK, ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc); asking again in 5 s (the faucet serves an address once a day, so nothing is sent twice)'));
-  assert.equal(faucetRefusalText(e), 'The board could not be reached (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc).');
+  assert.equal(faucetRefusalText(e), 'This machine cannot reach the board (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc).');
   assert.equal(faucetRefusalText(e, API), `This machine cannot reach the board at ${API} (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc): ${PROXY}`);
   // The script: --info against a board this machine cannot reach (its two waits are real: about 3 s).
   const out: string[] = [];

@@ -40,8 +40,10 @@
  * --dry-run makes the same start (keys, preflight), then the board's GETs
  * (offers, the feed of done trades, the reference price), and prints what it
  * would list and take. It sends nothing: its board calls can only be GETs, and
- * its chain transports refuse every send. A board this machine cannot reach
- * is said once, with the board's address and why, and is not asked again.
+ * its chain transports refuse every send. When one of those GETs gets no
+ * answer, the dry run says what happened in one sentence, with the board's
+ * address and why (as the preflight's board item does), and does not send
+ * the GETs after it.
  *
  * Keys are read only from the 0600 files the config names, never from the
  * command line. Every line printed goes through redact(): no key, control
@@ -612,7 +614,7 @@ function printPreflight(report: PreflightReport, cfg: BotConfig, say: (l: string
 /** The rest of a dry run: the board's GETs and the plan. Sends nothing. */
 async function dryRunRest(kit: BotKit, cfg: BotConfig, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number } }): Promise<number> {
   const { say, usdc } = x;
-  // A board this machine cannot reach at all is said once, in one sentence, and the reads after it are not sent.
+  // A read that got no answer is said in one sentence that names what happened (unreachableText), and the reads after it are not sent.
   let down = false;
   const read = async (what: string, f: () => Promise<void>) => {
     if (down) return;
