@@ -7,6 +7,7 @@ import { phaRpc, PhaRpcError, PhaReader } from '../src/pha.js';
 import { baseClient, BASE_FETCH_OPTIONS } from '../src/base.js';
 import { escrowFor } from '../src/checks.js';
 import { hexToDecimal } from '../src/codec.js';
+import { errorText } from '../src/redact.js';
 import { readVectors } from './fixtures/sdk-vectors.js';
 
 /**
@@ -54,8 +55,9 @@ test('67: the Phantasma client refuses a redirect from its node: views and sends
     const seen: RequestInit[] = [];
     // The allowlisted host, answered by a local server that redirects (the real fetch, so the redirect mode is real).
     const rpc = phaRpc('devnet', { fetch: (async (_u: string | URL | Request, init?: RequestInit) => { seen.push(init!); return fetch(pair.from, init); }) as typeof fetch });
-    await assert.rejects(rpc.views([{ contract: 'saturnescrow', method: 'getVersion', args: [] }]), /no answer/);
-    await assert.rejects(rpc.sendRaw('00'), /no answer/);
+    // The real fetch refuses the redirect, and the message says so.
+    await assert.rejects(rpc.views([{ contract: 'saturnescrow', method: 'getVersion', args: [] }]), /no answer \(unexpected redirect\)/);
+    await assert.rejects(rpc.sendRaw('00'), /no answer \(unexpected redirect\)/);
     assert.equal(pair.hits(), 0, 'nothing reached the host the redirect named');
     assert.ok(seen.length >= 2 && seen.every((i) => i.redirect === 'error'));
   } finally {
@@ -68,7 +70,7 @@ test('67: the Base client refuses a redirect from its RPC: the chain id read fai
   const pair = await redirectPair();
   try {
     const client = baseClient('devnet', { url: pair.from, timeoutMs: 5_000 });
-    await assert.rejects(client.chainId());
+    await assert.rejects(client.chainId(), (e) => errorText(e) === 'HTTP request failed (unexpected redirect)');
     await assert.rejects(client.sendRaw('0x02'));
     assert.equal(pair.hits(), 0, 'nothing reached the host the redirect named');
   } finally {

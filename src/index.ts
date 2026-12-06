@@ -41,7 +41,7 @@ import { SafetyError, SAFETY } from './errors.js';
 import { redactedLog, errorText, redact, type LogFn } from './redact.js';
 import { loadKeys, readSecretFile, knownRoleProblem, type LoadedKeys, type KeySecrets } from './keys.js';
 import { openStore, type KitStore, type StoreBackend } from './store.js';
-import { BoardClient, BoardSession, sleep as realSleep, type SleepFn } from './board.js';
+import { BoardClient, BoardSession, sleep as realSleep, noAnswerWords, unreachableText, type SleepFn } from './board.js';
 import { devnetFaucet, type FaucetOutcome } from './faucet.js';
 import { phaRpc, PhaReader, balanceOf, type PhaRpc } from './pha.js';
 import { baseClient, BaseReader, type BaseClient } from './base.js';
@@ -104,6 +104,15 @@ export interface HostedKitOptions extends Omit<KitOptions, 'phaKeyFile' | 'baseK
   store: StoreBackend;
   /** The store key that seals tokens and secrets (64 hex digits); null or absent: no sealing. */
   storeKey?: string | null;
+  /**
+   * The host the kit runs on, as its sentences name it after their first
+   * word: "the Worker" (cloudflare/). Default "the host". When the board
+   * gets no answer, the preflight names that host, never this machine ("The
+   * Worker cannot reach the board at ...: check the api setting, and try
+   * again in a few minutes."), with no advice about a machine's internet
+   * connection or proxy (unreachableText).
+   */
+  host?: string;
 }
 
 export interface KitInternals {
@@ -141,6 +150,8 @@ export interface KitInternals {
   storeKeyFile?: string | null;
   /** Long-poll wait, seconds (default 25). */
   pollWaitS?: number;
+  /** How long one board request may take before it counts as unanswered, ms (default 15 s). */
+  boardTimeoutMs?: number;
 }
 
 // ── The kit ──────────────────────────────────────────────────────────────────
@@ -242,6 +253,8 @@ function keeperForbid(c: P2PConfig | null): { pha: string[]; base: string[] } {
 
 /** Where a kit's keys, API key and store come from: files (createKit), or a host's secrets and database (createHostedKit). */
 interface KitHost {
+  /** The host the kit runs on, as its sentences name it (createHostedKit's `host`); null: this machine (createKit). */
+  readonly name: string | null;
   /** The host's own refusals of its options, before anything is read. */
   check(): void;
   apiKey(): Promise<string | undefined>;
@@ -252,6 +265,7 @@ interface KitHost {
 /** createKit's host: the two 0600 key files, an optional 0600 API key file, and the crash-safe data directory. */
 function fileHost(o: KitOptions): KitHost {
   return {
+    name: null,
     check() {
       if (typeof o.dataDir !== 'string' || !o.dataDir) throw flowError('BAD_INPUT', 'dataDir names the bot\'s data directory.');
       if (o.apiKey && o.apiKeyFile) throw flowError('BAD_INPUT', 'Give apiKey or apiKeyFile, not both.');
@@ -279,12 +293,14 @@ function fileHost(o: KitOptions): KitHost {
 /** createHostedKit's host: the key files' JSON text, the API key and the store key from the host's secrets; the store on its backend. */
 function secretHost(o: HostedKitOptions): KitHost {
   return {
+    name: typeof o.host === 'string' && o.host.trim() ? o.host.trim() : 'the host',
     check() {
       const k = o.keys as Partial<KeySecrets> | undefined;
       if (!k || typeof k !== 'object' || typeof k.pha !== 'string' || typeof k.base !== 'string') throw flowError('BAD_INPUT', 'keys holds the two key files\' JSON text: { pha, base }.');
       if (!o.store || typeof o.store !== 'object' || typeof o.store.open !== 'function') throw flowError('BAD_INPUT', 'store is the StoreBackend that keeps the bot\'s records.');
       if (o.storeKey !== undefined && o.storeKey !== null && typeof o.storeKey !== 'string') throw flowError('BAD_INPUT', 'storeKey is the store key as 64 hex digits, or null.');
       if (o.apiKey !== undefined && typeof o.apiKey !== 'string') throw flowError('BAD_INPUT', 'apiKey is text.');
+      if (o.host !== undefined && typeof o.host !== 'string') throw flowError('BAD_INPUT', 'host is text: the host the kit runs on, as its sentences name it ("the Worker").');
     },
     async apiKey() {
       return o.apiKey?.trim() || undefined;
@@ -341,7 +357,7 @@ async function buildKit(o: Omit<KitOptions, 'phaKeyFile' | 'baseKeyFile' | 'data
 
   // The API key: from its 0600 file, or as given (a host's secret); never both.
   const apiKey = await host.apiKey();
-  const board = new BoardClient({ network, api: o.api ?? DEFAULT_API, apiKey, fetch: io.fetch, log, sleep });
+  const board = new BoardClient({ network, api: o.api ?? DEFAULT_API, apiKey, fetch: io.fetch, log, sleep, ...(io.boardTimeoutMs ? { timeoutMs: io.boardTimeoutMs } : {}) });
 
   // /config is display only: its keeper addresses can only add a refusal of the bot's own key (check 68).
   let config: P2PConfig | null = null;
@@ -386,7 +402,7 @@ async function buildKit(o: Omit<KitOptions, 'phaKeyFile' | 'baseKeyFile' | 'data
     });
     const taker = new Taker({ network, address: keys.address, session, engine, deps, log });
     log(`[kit] ${network}: ready (board ${board.api}${board.keyed ? ', with an API key' : ''}; claim mode ${claimMode}; ${o.usePermit !== false ? 'permit' : 'approve then lock'})`);
-    return makeKit({ network, keys, board, pha, base, store, engine, taker, deps, log, cfg, now });
+    return makeKit({ network, keys, board, pha, base, store, engine, taker, deps, log, cfg, now, host: host.name });
   } catch (e) {
     await store.close().catch(() => undefined);
     throw e;
@@ -395,7 +411,7 @@ async function buildKit(o: Omit<KitOptions, 'phaKeyFile' | 'baseKeyFile' | 'data
 
 function makeKit(x: {
   network: Network; keys: LoadedKeys; board: BoardClient; pha: PhaReader; base: BaseReader; store: KitStore; engine: Engine; taker: Taker;
-  deps: checks.CheckDeps; log: LogFn; cfg: P2PNetConfig; now: () => number;
+  deps: checks.CheckDeps; log: LogFn; cfg: P2PNetConfig; now: () => number; host: string | null;
 }): Kit {
   const kit: Kit = {
     network: x.network,
@@ -432,7 +448,7 @@ function makeKit(x: {
  * Pins, vectors, paused, fee, bounds, caps, balances, clock skew (section 6.3). Reads only; a failed read is a failed
  * item. A token the escrow takes no locks of on this network is an item that passes, with code TOKEN_OFF.
  */
-async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardClient; pha: PhaReader; base: BaseReader; deps: checks.CheckDeps; cfg: P2PNetConfig; now: () => number }): Promise<PreflightReport> {
+async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardClient; pha: PhaReader; base: BaseReader; deps: checks.CheckDeps; cfg: P2PNetConfig; now: () => number; host: string | null }): Promise<PreflightReport> {
   const items: PreflightItem[] = [];
   const add = (name: string, p: checks.Problem | null, okText: string) => items.push(Object.freeze(p ? { name, ok: false, text: p.text, code: p.code } : { name, ok: true, text: okText }));
   const fail = (name: string, text: string, code?: string) => items.push(Object.freeze({ name, ok: false, text, ...(code ? { code } : {}) }));
@@ -493,6 +509,10 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
   } catch { /* reported by the clock item */ }
   const clock = await checks.chainClock(x.deps);
   add('clock', clock.ok ? null : clock.problem, `This machine's clock is within ${CLOCK_SKEW_MAX / 60} minutes of Base's newest block.`);
+  // A /config that got no answer is said in one sentence that names what happened (unreachableText), of this machine or
+  // of the host the kit runs on (createHostedKit's `host`); /me is then not asked.
+  const asker = x.host ? { host: x.host } : {};
+  let unanswered: string | null = null;
   try {
     const c = await x.board.config(SETUP_CALL);
     if (!c.enabled) fail('board', `P2P is off on ${x.network} at this board.`);
@@ -500,9 +520,12 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
     const role = knownRoleProblem(x.keys.address, keeperForbid(c));
     if (role) fail('keys', role, SAFETY.KEY_ROLE);
   } catch (e) {
-    fail('board', `Could not read the board's /config (${errorText(e)}).`);
+    unanswered = noAnswerWords(e, asker);
+    fail('board', unreachableText(e, x.board.api, asker) ?? `Could not read the board's /config (${errorText(e)}).`);
   }
-  if (x.board.keyed) {
+  if (x.board.keyed && unanswered) {
+    fail('api key', `Not read: ${unanswered} (see the board item).`);
+  } else if (x.board.keyed) {
     try {
       const me = await x.board.me(SETUP_CALL);
       const paused = [me.noShows.taker.pausedUntil, me.noShows.maker.pausedUntil].filter((v): v is number => v != null && v * 1000 > x.now());
@@ -525,10 +548,11 @@ export type { Policy, ResolvedPolicy, StepResult, StepAction, StepOutcome, Claim
 export { Taker, planFill, MAX_LEGS, MAX_TAKES } from './flows/taker.js';
 export { InstantSeller } from './flows/instant.js';
 export type { FillLeg, FillPlan } from './flows/taker.js';
-export { BoardClient, BoardSession, OfferPoller, TradePoller, CreateError, BOARD_ERRORS, retryRuleOf } from './board.js';
+export { BoardClient, BoardSession, OfferPoller, TradePoller, CreateError, BOARD_ERRORS, retryRuleOf, unreachableText } from './board.js';
 export { devnetFaucet, faucetClaimLines } from './faucet.js';
 export type { FaucetOutcome, FaucetClaim } from './faucet.js';
 export { SafetyError, BoardError, SAFETY, isSafetyError, isBoardError } from './errors.js';
+export type { NoAnswer } from './errors.js';
 export { CHECK_CODES, DONE_ELSEWHERE, instantBuyerLockProblem, instantWindowProblem, instantSwapReadsProblem } from './checks.js';
 export type { Problem, CheckId } from './checks.js';
 export { SIGNER_CODES, newSignGuards } from './signer.js';

@@ -166,7 +166,7 @@ export async function devnetFaucet(board: BoardClient, to: { pha?: string; base?
       }
       if (!unknownOutcome(e) || i >= resends || o.signal?.aborted) throw e;
       lost = true;
-      log(`faucet: no clear answer (${e.code}); asking again in ${Math.round(after / 1000)} s (the faucet serves an address once a day, so nothing is sent twice)`);
+      log(`faucet: no clear answer (${e.code}${e.causeText ? `, ${e.causeText}` : ''}); asking again in ${Math.round(after / 1000)} s (the faucet serves an address once a day, so nothing is sent twice)`);
       await wait(after, o.signal);
       if (o.signal?.aborted) throw e;
     }

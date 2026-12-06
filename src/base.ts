@@ -34,7 +34,7 @@ import { SafetyError, SAFETY } from './errors.js';
 import { isHex32, secretOpens } from './codec.js';
 import { p2pConfig, baseRpcProblem, BASE_BLOCK_SECONDS, MAX_FEE_BPS, type P2PNetConfig } from './pins.js';
 import { evmLower, type BaseSwap } from './rules.js';
-import { redact } from './redact.js';
+import { fetchCause, redact, withCause } from './redact.js';
 import type { Network } from './types.js';
 
 export type Hex = `0x${string}`;
@@ -421,7 +421,12 @@ export class BaseReader {
   /** Why this RPC must not be used (its chain id is not the pin, check 67), or null. */
   async chainIdProblem(): Promise<string | null> {
     let id: number;
-    try { id = await this.client.chainId(); } catch { return 'Could not read the Base RPC\'s chain id.'; }
+    try {
+      id = await this.client.chainId();
+    } catch (e) {
+      const why = fetchCause(e);
+      return `Could not read the Base RPC's chain id${why ? ` (${why})` : ''}.`;
+    }
     return id === this.cfg.base.chainId ? null : `The Base RPC serves chain ${id}, not ${this.cfg.base.name} (${this.cfg.base.chainId}).`;
   }
 
@@ -1010,8 +1015,9 @@ export async function notSendable(client: BaseClient, p: PreparedTx, o: { replac
   let block: BaseBlock, count: number;
   try {
     [block, count] = await Promise.all([client.block({ tag: 'latest' }), client.nonce(p.from, o.replacing ? 'latest' : 'pending')]);
-  } catch {
-    return 'Could not read Base right before sending, so nothing was sent.';
+  } catch (e) {
+    const why = fetchCause(e);
+    return `Could not read Base right before sending${why ? ` (${why})` : ''}, so nothing was sent.`;
   }
   if (block.baseFeePerGas == null) return 'Could not read Base\'s network fee, so nothing was sent.';
   if (o.replacing) {
@@ -1116,13 +1122,17 @@ export function revertName(err: unknown): string | null {
   return null;
 }
 
-/** Short, redacted words for a Base error (never the request, which may carry a secret). */
+/**
+ * Short, redacted words for a Base error (never the request, which may carry
+ * a secret), with the cause when the RPC got no answer: "HTTP request failed
+ * (ENOTFOUND: getaddrinfo ENOTFOUND sepolia.base.org)".
+ */
 export function baseErrorText(err: unknown): string {
   const name = revertName(err);
   if (name) return REVERTS[name] ?? name;
   const e = err as { shortMessage?: unknown; message?: unknown } | null;
   const m = typeof e?.shortMessage === 'string' && e.shortMessage ? e.shortMessage : typeof e?.message === 'string' ? e.message : String(err ?? 'error');
-  return redact(m.split('\n')[0] ?? m, 200);
+  return redact(withCause(redact(m.split('\n')[0] ?? m, 200), err), 400);
 }
 
 /** A typed Base address, lowercase, or null: 0x + 40 hex with a valid checksum when mixed case, never the zero address. */

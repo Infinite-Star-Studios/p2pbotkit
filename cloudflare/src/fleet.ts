@@ -149,6 +149,14 @@ export const BACKOFF_MS = 60_000;
 export const BACKOFF_MAX_MS = 15 * 60_000;
 /** Lines kept per bot for status and logs (the platform's logs keep them all). */
 export const LOG_LINES = 400;
+/**
+ * The Worker, as the kits' preflight (createHostedKit's `host`) and the dry
+ * run's board lines (dryRunRest's) name the host the bots run on: a board
+ * that gets no answer is "The Worker cannot reach the board at ...: check
+ * the api setting, and try again in a few minutes.", never this machine,
+ * whose internet connection and proxy a Worker's owner has no way to set.
+ */
+export const HOST_NAME = 'the Worker';
 
 // ── The host ─────────────────────────────────────────────────────────────────
 
@@ -555,6 +563,7 @@ export class Fleet {
       store: new SqlBackend(this.#host.sql, { network: cfg.network, name: def.name, where: `durable-object:${def.name}/${cfg.network}` }),
       storeKey: secret(env, `${p}_STORE_KEY`)?.trim() ?? null,
       ...(apiKey ? { apiKey } : {}),
+      host: HOST_NAME,
       log: o.log,
       // No long-polls: a Worker holds at most six requests waiting for their answer's headers at once, and a held
       // long-poll would make a chain read wait behind it. Plain polls every 5 s keep the offers listed (90 s).
@@ -1089,7 +1098,7 @@ export class Fleet {
         // An entry that tracks SOUL's price: one look through the fleet's own reader (GETs of the price sources only). It
         // reads the sources that are due, from here, and shows the others as the feed keeps them, with their times; the
         // first session after a start reads none again early.
-        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused, ...(tracksPrice(def.cfg) ? { prices: this.#prices() } : {}) });
+        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused, host: HOST_NAME, ...(tracksPrice(def.cfg) ? { prices: this.#prices() } : {}) });
       });
       return reply(200, { name, wouldStart: code === 0, lines });
     } catch (e) {

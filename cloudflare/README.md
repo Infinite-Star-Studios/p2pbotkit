@@ -426,6 +426,18 @@ address.
   above, the fourth within a minute, and each further one twice as late, up
   to 15.5 minutes. A session that has run for a minute ends the row, so
   deploys a few minutes apart are each followed within 30 s.
+- **A board the Worker cannot reach.** When the Worker finds no connection
+  to the board, the dry run and a start's preflight say so in one sentence,
+  with the board's address and why: `The Worker cannot reach the board at
+  https://apiops.saturnx.cc (Network connection lost): check the api
+  setting, and try again in a few minutes.` (`api` in the bot's entry of
+  `bots.json`: the board's own address unless you set one). A wait that
+  ran out says that the board did not answer in time (it may be busy, or
+  the Worker's network may be slow), and a redirect says to check the api
+  setting, as on a machine. The advice of `../README.md` about this
+  machine's internet connection and "Behind a proxy" is for a bot on a
+  machine of your own: a Worker reaches the board through Cloudflare's
+  network, with no proxy of yours to set.
 - **The lines** are redacted as on a machine: never a key, a control token
   or a swap secret. The Worker's logs (Workers Logs) keep them for a few
   days. The price keys travel only in their own headers, to their own
@@ -486,8 +498,10 @@ npm run test:workerd
 ```
 
 `npm test` runs the fleet, the control API, `npm run check-config` and the
-redirect rule on Node with fakes. Its offers that track SOUL's price read a
-fake fetch that answers the five sources at their exact addresses and
+redirect rule on Node with fakes, and checks that a board that gets no
+answer is said of the Worker, never of this machine. Its offers that track
+SOUL's price read a fake fetch that answers the five sources at their
+exact addresses and
 refuses any other (no test reaches the network): an entry listed at its
 price now, a take held until its exchange is read again, a reprice in
 place, a pull once the price is stale; the one feed shared by two bots
@@ -521,6 +535,6 @@ runner's offers that track SOUL's price.
 | `src/worker.ts` | The Worker and its Durable Object (`BotFleet`). |
 | `src/fleet.ts` | The sessions, the bots' states, the control calls, and the fleet's one feed of SOUL's price (read by `../examples/soul-price.ts`). |
 | `src/http.ts` | The control API and its token. |
-| `src/fetch.ts` | The fetch of every request, the price sources' included: never follows a redirect (the runtime has no redirect "error"). |
+| `src/fetch.ts` | The fetch of every request, the price sources' included: never follows a redirect (the runtime has no redirect "error"), and fails on one as Node's fetch does (`unexpected redirect`), so the kit says it as it does on a machine. |
 | `scripts/check-config.ts`, `scripts/deploy.ts` | `npm run check-config`; `npm run deploy` (the Worker, with `bots.json` as its `BOTS_CONFIG` secret). |
 | `test/` | The tests above; `test/workerd/` is a test Worker, never deployed. |

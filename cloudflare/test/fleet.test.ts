@@ -24,7 +24,7 @@ import {
   type FleetHost, type FleetKit, type Pricing
 } from '../src/fleet.js';
 import { handle, TOKEN_MIN, type FleetApi } from '../src/http.js';
-import { tokenToRaw, usdcToRaw, P2P_TOKENS, type HostedKitOptions, type LocalOffer, type LocalTrade, type OfferInput, type Policy, type Trade } from '../../src/index.js';
+import { BoardError, tokenToRaw, usdcToRaw, P2P_TOKENS, type HostedKitOptions, type LocalOffer, type LocalTrade, type OfferInput, type Policy, type Trade } from '../../src/index.js';
 import type { FeedState, TrackSource } from '../../examples/soul-price.js';
 
 /** Every call of the process's own fetch: none may come (a price is read through a world's fake fetch, or not at all). */
@@ -96,6 +96,7 @@ class FakeKit {
   count(fn: string): number { return this.calls.filter((c) => c.fn === fn).length; }
   #call(fn: string, arg?: unknown) { this.calls.push({ fn, arg, at: this.clock() }); }
   readonly board = {
+    api: 'https://apiops.saturnx.cc',
     // The board's list: the open offers (of one token, when one is asked for), each at its price there.
     offers: async (q: { symbol?: string } = {}, _o?: unknown) => this.offers.filter((o) => o.closedAt == null && (!q.symbol || o.symbol === q.symbol))
       .map((o) => ({ id: o.id, side: o.side, symbol: o.symbol, status: 'open', price: o.price, remaining: (this.left.get(o.id) ?? BigInt(o.tazTotal)).toString() })),
@@ -1266,6 +1267,30 @@ describe('the dry run', () => {
     assert.equal(kit.count('postOffer'), 0);
     await w.fleet.start('market');
     assert.equal((await w.fleet.dryRun('market')).status, 409);
+  });
+
+  test('a board that gets no answer is said of the Worker, never of this machine, its internet connection or a proxy: each kit is told its host (its preflight), and so is the dry run\'s own board line', async () => {
+    const w = world({ market: devnetBot() });
+    const kit = new FakeKit(w.vt.now, 'devnet');
+    w.kits.set('market', kit);
+    // The board's list gets no answer, as when workerd's fetch finds no connection.
+    const lost = new BoardError('NETWORK', 0, true, null, null, 'Could not reach the board (Network connection lost)', 'Network connection lost', 'connect');
+    const offers = kit.board.offers;
+    kit.board.offers = async () => { throw lost; };
+    const r = await w.fleet.dryRun('market');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(w.opts[0]!.host, 'the Worker', 'the kit says its preflight\'s board item of the Worker');
+    const lines = r.body.lines as string[];
+    assert.ok(lines.includes('[market] Board: The Worker cannot reach the board at https://apiops.saturnx.cc (Network connection lost): check the api setting, and try again in a few minutes.'), lines.join('\n'));
+    assert.ok(!lines.some((l) => /machine|internet|proxy|README/i.test(l)), lines.join('\n'));
+    assert.ok(!lines.some((l) => /feed of done trades|reference price/.test(l)), 'the later board reads are not sent');
+    assert.ok(lines.some((l) => /Dry run done: nothing was sent/.test(l)));
+    // So does every kit after it: the start's preflight and the sessions (the board answers again).
+    kit.board.offers = offers;
+    assert.equal((await w.fleet.start('market')).status, 200);
+    await session(w);
+    assert.ok(w.opts.length >= 3, `the dry run, the start and a session each built a kit (${w.opts.length})`);
+    assert.deepEqual([...new Set(w.opts.map((o) => o.host))], ['the Worker']);
   });
 });
 

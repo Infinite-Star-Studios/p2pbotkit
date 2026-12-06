@@ -278,6 +278,7 @@ class TrackKit {
   }
 
   readonly board = {
+    api: 'https://apiops.saturnx.cc',
     offers: async (q: { symbol?: string } = {}, o: unknown = {}): Promise<Offer[]> => {
       this.#call('board.offers', { q, o });
       if (this.failing.has('offers')) throw new BoardError('UNAVAILABLE', 503, true);
@@ -2010,6 +2011,46 @@ describe('track: a stop\'s status, the dry run\'s sources and lines, a price hel
       'Would reprice offer #2 from 0.0027 to 0.002774 mUSDC.'
     ]) has(sized, l);
     assert.ok(!sized.some((l) => l.startsWith('Would list') || l.startsWith('Would cancel')), sized.join('\n'));
+  });
+
+  test('a dry run whose board gets no answer: one sentence, the board reads after it not sent; the price sources are still read, and a kept offer is compared with the price the bot last set', async () => {
+    const vt = new VTime();
+    const run = async (down: boolean): Promise<{ lines: string[]; asked: string[] }> => {
+      const kit = new TrackKit(vt.now);
+      await keptOffer(kit, { price: '0.00297' });
+      // The board lists it past its limitPrice: a dry run that reads the board's list cancels it.
+      kit.boardPrice.set(1, '2400');
+      const asked: string[] = [];
+      const offers = kit.board.offers;
+      kit.board.offers = async (q, o) => {
+        asked.push('offers');
+        if (down) throw new BoardError('NETWORK', 0, true, null, null, 'Could not reach the board (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc)', 'ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc', 'connect');
+        return offers(q, o);
+      };
+      kit.board.recent = async () => { asked.push('recent'); return { trades: [], next: null }; };
+      kit.board.reference = async () => { asked.push('reference'); throw new Error('no reference on the fake kit'); };
+      const feed = new Feed(vt.now).set({ kucoin: '0.00286' });
+      const out = sink();
+      assert.equal(await dryRunRest(kit as unknown as BotKit, hosted({ offers: [SELL] }), { say: out.out, usdc: 'mUSDC', blocking: [], refused: () => ({ boardWrites: 0, chainSends: 0 }), prices: new PriceReader({ fetch: feed.fetch, now: vt.now }) }), 0);
+      assert.deepEqual(kit.calls.map((c) => c.fn).filter((fn) => fn !== 'board.offers'), [], 'nothing sent');
+      return { lines: out.lines, asked };
+    };
+    const has = (lines: string[], l: string) => assert.ok(lines.includes(l), `${l}\n---\n${lines.join('\n')}`);
+    const tracked = `Tracked: ${SELL_WORDS}: SOUL at 0.00286 USD on kucoin, so 0.002975 mUSDC now; its limitPrice is 12.6% under SOUL's price.`;
+    // The board answers: every board read is sent, and the kept offer is judged by the board's price for it.
+    const up = await run(false);
+    assert.deepEqual(up.asked, ['offers', 'recent', 'reference']);
+    has(up.lines, tracked);
+    has(up.lines, 'Would cancel offer #1: its listed price 0.0024 mUSDC is past its limitPrice 0.0025 mUSDC.');
+    // The board gets no answer: one sentence with its address and why, no feed or reference price asked; the sources still read.
+    const gone = await run(true);
+    assert.deepEqual(gone.asked, ['offers'], 'the board reads after the one that got no answer are not sent');
+    assert.deepEqual(gone.lines.filter((l) => l.startsWith('Board:')), [
+      'Board: This machine cannot reach the board at https://apiops.saturnx.cc (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc): check its internet connection, and if it reaches the internet only through a proxy, see "Behind a proxy" in README.md.'
+    ]);
+    has(gone.lines, tracked);
+    has(gone.lines, `Would keep offer #1 listed at 0.00297 mUSDC: ${SELL_WORDS}.`);
+    assert.ok(!gone.lines.some((l) => l.startsWith('Would cancel')), gone.lines.join('\n'));
   });
 
   test('a price held at its limitPrice: a sell whose price now is under its limit is listed at the limit, the dry run says so, and a take at the limit is accepted', async () => {

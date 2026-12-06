@@ -63,7 +63,9 @@ refusal are the same.
   requests through a host's fetch, for a runtime with no
   `redirect: 'error'` (Cloudflare Workers). The host's fetch must never
   follow a redirect (check 67); `cloudflare/` gives one that fails on every
-  redirect.
+  redirect as Node's fetch fails on one (`fetch failed`, its cause
+  `unexpected redirect`), for the board's requests too, so the kit says a
+  redirect there as it does on a machine.
 - The runner (`examples/seller-bot.ts`): `parseHostedConfig` (a config
   without `keys`, `dataDir` and `apiKeyFile`), and `trade()` with a
   session (`TradeSession`: an end that pauses rather than stops, a stop
@@ -117,8 +119,10 @@ refusal are the same.
   CoinMarketCap and CoinGecko are optional, in 0600 files named by
   `priceKeyFiles`. `examples/README.md`, "Offers that track SOUL's
   price", has the rules. A config without `track` behaves as before.
-- The runner (`examples/seller-bot.ts`): `BotKit` includes `repriceOffer`
-  (`createKit`'s kit has it; a fake kit of your own needs it too).
+- The runner (`examples/seller-bot.ts`): `BotKit` includes `repriceOffer`,
+  and its `board` includes `api`, which the dry run names when the board
+  gets no answer (`createKit`'s kit has both; a fake kit of your own needs
+  them too).
   `trade()` takes the reader of SOUL's price as `TradeOptions.prices` (a
   host makes one and shares it among its bots) and hands each price step's
   outcome to `TradeSession.tracked`, and, once a stop has cancelled every
@@ -154,6 +158,51 @@ refusal are the same.
   tracked entry's price and listing; after a stop, its entries show no
   price and no listing. `npm run check-config` gives a tracked bid's
   lowest price. A fleet whose configs have no `track` behaves as before.
+
+A request that gets no answer now says why. No trade, check, retry or
+setting changes.
+
+- The board's `NETWORK` error keeps its code and its retries, and its
+  message now ends with the cause Node gave: its code and its message, cut
+  to about 120 characters and redacted (never a URL query, a header, an API
+  key or a token), for example `NETWORK: Could not reach the board
+  (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc)`, or the wait that
+  ran out (`The board did not answer in time (timed out after 15 s)`). A
+  certificate that is not valid yet, or no longer (`CERT_NOT_YET_VALID`,
+  `CERT_HAS_EXPIRED`), adds that this machine's clock may be wrong
+  (`date -u` shows it). The new `BoardError.causeText` holds the cause
+  alone.
+- The board's retry log line carries the same cause: `board: GET
+  /v1/prices/reference failed (NETWORK, ENOTFOUND: getaddrinfo ENOTFOUND
+  apiops.saturnx.cc); sending it again in 1.0 s (retry 1 of 5)`.
+- The Phantasma RPC says why the same way (`Phantasma getAccount: no answer
+  (ENOTFOUND: ...)`, where it named only `TypeError`), and an answer cut off
+  half way now counts as no answer instead of "not JSON". So do the Base
+  RPC (`HTTP request failed (ECONNREFUSED: ...)`, also in the chain id
+  check at start and in the read right before a send) and the devnet
+  faucet's "asking again" line. The cause is only ever Node's own error:
+  an RPC's own error answer, which may echo its URL or key, adds nothing.
+- `preflight()`'s `board` item, the example bots' dry run and the faucet
+  script say a request that got no answer in one sentence, with the board's
+  address and the cause; the new export `unreachableText()` words it, and
+  the new `BoardError.noAnswer` says what kind of no answer it was. Only no
+  connection (DNS, a connection refused or reset, a certificate) says that
+  this machine cannot reach the board and points to "Behind a proxy" in
+  `README.md`. A wait that ran out says that the board did not answer in
+  time (it may be busy), a redirect the kit refused says to check the `api`
+  setting, and an answer cut off part way says so. The preflight then does
+  not ask `/me` (its `api key` item points to the `board` item), and the dry
+  run does not read the feed or the reference price once the offers got no
+  answer.
+- On a host, these sentences name the host in place of this machine:
+  `unreachableText(e, api, { host })`, and `createHostedKit`'s new option
+  `host` ("the host" by default) for its preflight's `board` and `api key`
+  items; the runner's `dryRunRest` takes the same `host`. `cloudflare/`
+  gives "the Worker": `The Worker cannot reach the board at ...: check the
+  api setting, and try again in a few minutes.`, and a wait that ran out
+  names the Worker's network, with no advice about a machine's internet
+  connection or "Behind a proxy", which a Worker's owner has no way to set.
+  On a machine nothing changes.
 
 ## 0.3.1 (21 November 2026)
 

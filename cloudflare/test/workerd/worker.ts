@@ -62,6 +62,7 @@ async function fakeKit(o: HostedKitOptions): Promise<FleetKit> {
   const kit = {
     network: o.network, address: ADDRESS,
     board: {
+      api: 'https://apiops.saturnx.cc',
       // The board's list: the open offers in the store (of one token, when one is asked for), at their prices.
       offers: async (q: { symbol?: string } = {}, _o?: unknown) => (await store.listOffers()).filter((x) => x.closedAt == null && (!q.symbol || x.symbol === q.symbol))
         .map((x) => ({ id: x.id, side: x.side, symbol: x.symbol, status: 'open', price: x.price, remaining: x.tazTotal })),

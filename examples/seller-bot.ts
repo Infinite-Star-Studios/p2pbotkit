@@ -42,7 +42,10 @@
  * --dry-run makes the same start (keys, preflight), then the board's GETs
  * (offers, the feed of done trades, the reference price), and prints what it
  * would list and take. It sends nothing: its board calls can only be GETs, and
- * its chain transports refuse every send.
+ * its chain transports refuse every send. When one of those GETs gets no
+ * answer, the dry run says what happened in one sentence, with the board's
+ * address and why (as the preflight's board item does), and does not send
+ * the GETs after it.
  *
  * Keys are read only from the 0600 files the config names, never from the
  * command line. Every line printed goes through redact(): no key, control
@@ -70,7 +73,7 @@ import { baseClient, type BaseClient } from '../src/base.js';
 import { DEFAULT_API, USDC_DECIMALS, INSTANT_NETWORKS, SOUL_RESERVE, PHA_LOCK_KCAL, instantTiming, phaPinned, baseDeployed } from '../src/pins.js';
 import { usdcFor, amountText, followOfferProblem, FOLLOW_TAKE_USD_MAX } from '../src/rules.js';
 import { errorText } from '../src/redact.js';
-import { sleep as realSleep, CreateError, type SleepFn } from '../src/board.js';
+import { sleep as realSleep, CreateError, unreachableText, type SleepFn } from '../src/board.js';
 
 // ── The config ───────────────────────────────────────────────────────────────
 
@@ -521,7 +524,7 @@ export function readOnlyTransports(network: Network, given: KitInternals | undef
 
 /** What the runner uses of a Kit (createKit's Kit has all of it; tests pass a fake). */
 export type BotKit = Pick<Kit, 'network' | 'address' | 'preflight' | 'postOffer' | 'cancelOffer' | 'repriceOffer' | 'buyUpTo' | 'sellDownTo' | 'run' | 'close'> & {
-  readonly board: Pick<Kit['board'], 'offers' | 'recent' | 'reference' | 'heartbeat'>;
+  readonly board: Pick<Kit['board'], 'offers' | 'recent' | 'reference' | 'heartbeat' | 'api'>;
   readonly store: Pick<Kit['store'], 'listOffers' | 'listTrades' | 'listPending'>;
   readonly pha: Pick<Kit['pha'], 'balances'>;
   readonly base: Pick<Kit['base'], 'readFunds'>;
@@ -1363,30 +1366,41 @@ export function printPreflight(report: PreflightReport, cfg: Pick<HostedBotConfi
  * The rest of a dry run: the board's GETs and the plan. Sends nothing. With
  * an entry that tracks a price, it also looks at the price sources through
  * `prices` (GETs only, of the sources that are due; without a reader, none is
- * read) and says each source's price and each such entry's price now.
+ * read) and says each source's price and each such entry's price now. `host`
+ * names a host the bot runs on in place of this machine ("the Worker", as the
+ * kit's own `host` of createHostedKit): a board that gets no answer is then
+ * said of that host (unreachableText).
  */
-export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeFromBalances' | 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number }; prices?: PriceReader }): Promise<number> {
+export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeFromBalances' | 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number }; prices?: PriceReader; host?: string }): Promise<number> {
   const { say, usdc } = x;
+  // The board's open offers (null: not read), which the lines of the kept offers below compare with.
   let book: Offer[] | null = null;
-  try {
+  // A read that got no answer is said in one sentence that names what happened (unreachableText), of this machine or of
+  // the host the bot runs on, and the reads after it are not sent.
+  let down = false;
+  const read = async (what: string, f: () => Promise<void>) => {
+    if (down) return;
+    try {
+      await f();
+    } catch (e) {
+      const unreachable = unreachableText(e, kit.board.api, { host: x.host });
+      down = unreachable !== null;
+      say(`Board: ${unreachable ?? `${what} could not be read (${explain(e)}).`}`);
+    }
+  };
+  await read('the offers', async () => {
     const offers = await kit.board.offers();
     book = offers;
     say(`Board: ${offers.length} open offer(s).`);
     for (const line of bookLines(offers, usdc)) say(`  ${line}`);
-  } catch (e) {
-    say(`Board: the offers could not be read (${explain(e)}).`);
-  }
-  try {
+  });
+  await read('the feed', async () => {
     const feed = await kit.board.recent({ limit: 20 });
     say(`Board: ${feed.trades.length} trade(s) in the latest page of the feed of done trades.`);
-  } catch (e) {
-    say(`Board: the feed could not be read (${explain(e)}).`);
-  }
-  try {
+  });
+  await read('the reference price', async () => {
     for (const line of referenceLines(await kit.board.reference(), cfg, usdc)) say(line);
-  } catch (e) {
-    say(`Board: the reference price could not be read (${explain(e)}).`);
-  }
+  });
   const kept = (await kit.store.listOffers()).filter((k) => k.closedAt == null);
   const tracking = cfg.offers.some((w) => w.track);
   // One look at the price sources of the entries that track a price, and each entry's price now from it.

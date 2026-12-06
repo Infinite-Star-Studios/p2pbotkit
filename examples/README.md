@@ -703,13 +703,15 @@ chain, the preflight), then reads the board (its open offers, the feed of done
 trades, the reference price) and prints what it would list and take. It sends
 nothing: its board calls can only be GETs, its chain transports refuse every
 send, and its closing lines count the writes and sends it refused (always 0)
-and name any check a real start would stop on. With `sizeFromBalances` it
-prints what a look at the balances would do now. It knows what is left of
-an offer from the board's public list alone (asking for one offer is a
-write), so an offer the board no longer shows is printed as kept. With an
-entry that tracks SOUL's price it also reads that entry's price sources
-once, and prints what they say and what a start would list, reprice or
-cancel ("Offers that track SOUL's price", above).
+and name any check a real start would stop on. When a board read gets no
+answer, it says what happened in one sentence and skips the board reads after
+it. With `sizeFromBalances` it prints what a look at the balances would do
+now. It knows what is left of an offer from the board's public list alone
+(asking for one offer is a write), so an offer the board no longer shows is
+printed as kept. With an entry that tracks SOUL's price it also reads that
+entry's price sources once (a board read that got no answer does not skip
+them: they are not the board), and prints what they say and what a start
+would list, reprice or cancel ("Offers that track SOUL's price", above).
 
 ## Stopping, restarting
 

@@ -1883,6 +1883,53 @@ describe('preflight and the kit object', () => {
     assert.equal(w.pha.sent.length + w.base.sent.length, 0, 'reads only');
   });
 
+  test('preflight: a board this machine cannot reach is one plain sentence with its address and why; /me is not asked', async () => {
+    const w = world();
+    const asked: string[] = [];
+    const down = (async (u: string | URL | Request) => {
+      asked.push(new URL(String(u)).pathname);
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND apiops.example'), { code: 'ENOTFOUND' }) });
+    }) as typeof fetch;
+    const h = await kitFor(w, await newBot(w), { apiKey: 'sat_' + 'k'.repeat(20), internals: { fetch: down } });
+    assert.ok(h.logs.some((l) => l.includes('the board\'s /config could not be read (NETWORK: Could not reach the board (ENOTFOUND: getaddrinfo ENOTFOUND apiops.example))')), h.logs.join('\n'));
+    assert.ok(h.logs.some((l) => l.includes('board: GET /v1/p2p/config failed (NETWORK, ENOTFOUND: getaddrinfo ENOTFOUND apiops.example); sending it again')), h.logs.join('\n'));
+    asked.length = 0;
+    const rep = await h.kit.preflight();
+    assert.equal(rep.ok, false);
+    assert.deepEqual(rep.items.find((i) => i.name === 'board'), {
+      name: 'board', ok: false,
+      text: 'This machine cannot reach the board at http://127.0.0.1:9 (ENOTFOUND: getaddrinfo ENOTFOUND apiops.example): check its internet connection, and if it reaches the internet only through a proxy, see "Behind a proxy" in README.md.'
+    });
+    assert.deepEqual(rep.items.find((i) => i.name === 'api key'), { name: 'api key', ok: false, text: 'Not read: this machine cannot reach the board (see the board item).' });
+    assert.deepEqual([...new Set(asked)], ['/v1/p2p/config'], 'the board was asked for /config only, not /me');
+    assert.equal(asked.length, 3, '/config sent 3 times, as before (2 retries)');
+    // The chains are not the board: their items still pass.
+    for (const name of ['code pin', 'base chain', 'saturnswap', 'phantasma balance', 'base balance', 'clock']) assert.ok(rep.items.some((i) => i.name === name && i.ok), name);
+  });
+
+  test('preflight: a board that does not answer in time says so (it may be busy), not that this machine cannot reach it; /me is not asked', async () => {
+    const w = world();
+    const asked: string[] = [];
+    // A board that never answers: the fetch fails only when the kit's own wait for the send runs out (its signal aborts).
+    const silent = ((u: string | URL | Request, init?: RequestInit) => new Promise<Response>((_ok, fail) => {
+      asked.push(new URL(String(u)).pathname);
+      init?.signal?.addEventListener('abort', () => fail(init.signal?.reason), { once: true });
+    })) as typeof fetch;
+    const h = await kitFor(w, await newBot(w), { apiKey: 'sat_' + 'k'.repeat(20), internals: { fetch: silent, boardTimeoutMs: 20 } });
+    assert.ok(h.logs.some((l) => l.includes('board: GET /v1/p2p/config failed (NETWORK, timed out after 20 ms); sending it again')), h.logs.join('\n'));
+    asked.length = 0;
+    const rep = await h.kit.preflight();
+    assert.equal(rep.ok, false);
+    const board = rep.items.find((i) => i.name === 'board');
+    assert.deepEqual(board, {
+      name: 'board', ok: false,
+      text: 'The board at http://127.0.0.1:9 did not answer in time (timed out after 20 ms): it may be busy, or this machine\'s network may be slow; try again in a few minutes.'
+    });
+    assert.doesNotMatch(board?.text ?? '', /cannot reach|proxy/);
+    assert.deepEqual(rep.items.find((i) => i.name === 'api key'), { name: 'api key', ok: false, text: 'Not read: the board did not answer in time (see the board item).' });
+    assert.deepEqual(asked, ['/v1/p2p/config', '/v1/p2p/config', '/v1/p2p/config'], '/config sent 3 times, as before (2 retries); /me not asked');
+  });
+
   test('run() twice at once, and close() while running, are refused; close() after run() ends releases the data directory', async () => {
     const w = world();
     const bot = await newBot(w);
@@ -2621,5 +2668,57 @@ describe('createHostedKit: the keys from a host\'s secrets, the store on SQLite 
     await assert.rejects(hostedFor(w, bot, db, { keys: { pha: JSON.stringify({ wif }), base: '{"privateKey":"0x12"}', names: { base: 'MY_BASE' } } }), bad('KEY_FILE', /Base key secret MY_BASE needs "privateKey"/));
     await assert.rejects(hostedFor(w, bot, db, { keys: { pha: ' ', base: '{}' } }), bad('KEY_FILE', /secret PHA_KEY is empty/));
     await assert.rejects(hostedFor(w, bot, db, { storeKey: 'abc' }), bad('STORE_KEY', /32 bytes/));
+  });
+
+  test('preflight on a host: a board that gets no answer is said of the host the kit runs on (its option host: the Worker; by default the host), never of this machine, and with no word of its internet connection or a proxy; /me is not asked', async () => {
+    const w = world();
+    const bot = await newBot(w);
+    const apiKey = 'sat_' + 'k'.repeat(20);
+    const asked: string[] = [];
+    // No connection, as workerd's fetch fails when it finds none.
+    const lost = (async (u: string | URL | Request) => {
+      asked.push(new URL(String(u)).pathname);
+      throw new TypeError('Network connection lost.');
+    }) as typeof fetch;
+    const noMachine = (rep: { items: ReadonlyArray<{ text: string }> }) => {
+      for (const i of rep.items) assert.doesNotMatch(i.text, /cannot reach.*internet|proxy|README|This machine cannot/i, i.text);
+    };
+    const worker = await hostedFor(w, bot, new Sqlite!(':memory:'), { apiKey, host: 'the Worker', internals: { fetch: lost } });
+    asked.length = 0;
+    const rep = await worker.kit.preflight();
+    assert.equal(rep.ok, false);
+    assert.deepEqual(rep.items.find((i) => i.name === 'board'), {
+      name: 'board', ok: false,
+      text: 'The Worker cannot reach the board at http://127.0.0.1:9 (Network connection lost): check the api setting, and try again in a few minutes.'
+    });
+    assert.deepEqual(rep.items.find((i) => i.name === 'api key'), { name: 'api key', ok: false, text: 'Not read: the Worker cannot reach the board (see the board item).' });
+    assert.deepEqual([...new Set(asked)], ['/v1/p2p/config'], 'the board was asked for /config only, not /me');
+    noMachine(rep);
+    await worker.kit.close();
+    // Without the option: the host.
+    const plain = await hostedFor(w, bot, new Sqlite!(':memory:'), { apiKey, internals: { fetch: lost } });
+    const rep2 = await plain.kit.preflight();
+    assert.equal(rep2.items.find((i) => i.name === 'board')?.text, 'The host cannot reach the board at http://127.0.0.1:9 (Network connection lost): check the api setting, and try again in a few minutes.');
+    assert.equal(rep2.items.find((i) => i.name === 'api key')?.text, 'Not read: the host cannot reach the board (see the board item).');
+    noMachine(rep2);
+    await plain.kit.close();
+    // A board that never answers: the wait ran out, and the network that may be slow is the Worker's.
+    const silent = ((_u: string | URL | Request, init?: RequestInit) => new Promise<Response>((_ok, fail) => {
+      init?.signal?.addEventListener('abort', () => fail(init.signal?.reason), { once: true });
+    })) as typeof fetch;
+    const late = await hostedFor(w, bot, new Sqlite!(':memory:'), { apiKey, host: 'the Worker', internals: { fetch: silent, boardTimeoutMs: 20 } });
+    const rep3 = await late.kit.preflight();
+    assert.equal(rep3.items.find((i) => i.name === 'board')?.text, 'The board at http://127.0.0.1:9 did not answer in time (timed out after 20 ms): it may be busy, or the Worker\'s network may be slow; try again in a few minutes.');
+    assert.equal(rep3.items.find((i) => i.name === 'api key')?.text, 'Not read: the board did not answer in time (see the board item).');
+    noMachine(rep3);
+    await late.kit.close();
+    // A host that is not text is refused before anything is read; a blank one is the host.
+    const db = new Sqlite!(':memory:');
+    await assert.rejects(hostedFor(w, bot, db, { host: 42 as never }), (e: unknown) => e instanceof SafetyError && e.code === 'BAD_INPUT' && /host is text/.test(e.detail));
+    assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().length, 0, 'the store was never opened');
+    const blank = await hostedFor(w, bot, db, { apiKey, host: '  ', internals: { fetch: lost } });
+    assert.match((await blank.kit.preflight()).items.find((i) => i.name === 'board')?.text ?? '', /^The host cannot reach the board at /);
+    await blank.kit.close();
+    // A kit on files is on this machine, as before (the tests of createKit above).
   });
 });
