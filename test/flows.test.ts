@@ -1883,6 +1883,53 @@ describe('preflight and the kit object', () => {
     assert.equal(w.pha.sent.length + w.base.sent.length, 0, 'reads only');
   });
 
+  test('preflight: a board this machine cannot reach is one plain sentence with its address and why; /me is not asked', async () => {
+    const w = world();
+    const asked: string[] = [];
+    const down = (async (u: string | URL | Request) => {
+      asked.push(new URL(String(u)).pathname);
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND apiops.example'), { code: 'ENOTFOUND' }) });
+    }) as typeof fetch;
+    const h = await kitFor(w, await newBot(w), { apiKey: 'sat_' + 'k'.repeat(20), internals: { fetch: down } });
+    assert.ok(h.logs.some((l) => l.includes('the board\'s /config could not be read (NETWORK: Could not reach the board (ENOTFOUND: getaddrinfo ENOTFOUND apiops.example))')), h.logs.join('\n'));
+    assert.ok(h.logs.some((l) => l.includes('board: GET /v1/p2p/config failed (NETWORK, ENOTFOUND: getaddrinfo ENOTFOUND apiops.example); sending it again')), h.logs.join('\n'));
+    asked.length = 0;
+    const rep = await h.kit.preflight();
+    assert.equal(rep.ok, false);
+    assert.deepEqual(rep.items.find((i) => i.name === 'board'), {
+      name: 'board', ok: false,
+      text: 'This machine cannot reach the board at http://127.0.0.1:9 (ENOTFOUND: getaddrinfo ENOTFOUND apiops.example): check its internet connection, and if it reaches the internet only through a proxy, see "Behind a proxy" in README.md.'
+    });
+    assert.deepEqual(rep.items.find((i) => i.name === 'api key'), { name: 'api key', ok: false, text: 'Not read: this machine cannot reach the board (see the board item).' });
+    assert.deepEqual([...new Set(asked)], ['/v1/p2p/config'], 'the board was asked for /config only, not /me');
+    assert.equal(asked.length, 3, '/config sent 3 times, as before (2 retries)');
+    // The chains are not the board: their items still pass.
+    for (const name of ['code pin', 'base chain', 'saturnswap', 'phantasma balance', 'base balance', 'clock']) assert.ok(rep.items.some((i) => i.name === name && i.ok), name);
+  });
+
+  test('preflight: a board that does not answer in time says so (it may be busy), not that this machine cannot reach it; /me is not asked', async () => {
+    const w = world();
+    const asked: string[] = [];
+    // A board that never answers: the fetch fails only when the kit's own wait for the send runs out (its signal aborts).
+    const silent = ((u: string | URL | Request, init?: RequestInit) => new Promise<Response>((_ok, fail) => {
+      asked.push(new URL(String(u)).pathname);
+      init?.signal?.addEventListener('abort', () => fail(init.signal?.reason), { once: true });
+    })) as typeof fetch;
+    const h = await kitFor(w, await newBot(w), { apiKey: 'sat_' + 'k'.repeat(20), internals: { fetch: silent, boardTimeoutMs: 20 } });
+    assert.ok(h.logs.some((l) => l.includes('board: GET /v1/p2p/config failed (NETWORK, timed out after 20 ms); sending it again')), h.logs.join('\n'));
+    asked.length = 0;
+    const rep = await h.kit.preflight();
+    assert.equal(rep.ok, false);
+    const board = rep.items.find((i) => i.name === 'board');
+    assert.deepEqual(board, {
+      name: 'board', ok: false,
+      text: 'The board at http://127.0.0.1:9 did not answer in time (timed out after 20 ms): it may be busy, or this machine\'s network may be slow; try again in a few minutes.'
+    });
+    assert.doesNotMatch(board?.text ?? '', /cannot reach|proxy/);
+    assert.deepEqual(rep.items.find((i) => i.name === 'api key'), { name: 'api key', ok: false, text: 'Not read: the board did not answer in time (see the board item).' });
+    assert.deepEqual(asked, ['/v1/p2p/config', '/v1/p2p/config', '/v1/p2p/config'], '/config sent 3 times, as before (2 retries); /me not asked');
+  });
+
   test('run() twice at once, and close() while running, are refused; close() after run() ends releases the data directory', async () => {
     const w = world();
     const bot = await newBot(w);

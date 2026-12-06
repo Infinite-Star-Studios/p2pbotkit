@@ -13,7 +13,12 @@
  *     when the board names no wait), at most 5 times. An error body without
  *     `retryable` (a board from before wave B) follows the table of section
  *     2.6 (BOARD_ERRORS). PRICE_CHANGED and IDEMPOTENCY_MISMATCH are never
- *     sent again.
+ *     sent again. A request that got no answer is a BoardError NETWORK that
+ *     says why, as does its retry log line: Node's code and message (DNS,
+ *     a refused connection, a certificate), redacted, or the wait that ran
+ *     out (causeText). `noAnswer` says what kind it was: no connection, the
+ *     wait ran out, a redirect refused, or an answer cut off part way;
+ *     unreachableText words it for people.
  *   - Creates (offers and takes) always carry a client token hash (section
  *     2.1.4). A create whose answer was lost (no answer, or a 5xx) is sent
  *     again only to a board that keeps client hashes (keepsHashes(): it
@@ -57,8 +62,8 @@
  * made while the kit was down comes back at once; the next round long-polls
  * from that answer's server time.
  */
-import { BoardError, SafetyError, SAFETY } from './errors.js';
-import { redactedLog, type LogFn } from './redact.js';
+import { BoardError, SafetyError, SAFETY, type NoAnswer } from './errors.js';
+import { fetchCause, redact, redactedLog, timedOutText, type LogFn } from './redact.js';
 import { TOKEN_RE, isHex32, newControlToken, tokenHashOf } from './codec.js';
 import { DEFAULT_API, tokenOf, isContractName } from './pins.js';
 import { TRADE_STATUSES, evmLower, isPhaAddress, tradeMismatch, usdcFor } from './rules.js';
@@ -200,6 +205,48 @@ export function outcomeUnknown(e: unknown): boolean {
 }
 
 /**
+ * A request that got no answer from the board (code NETWORK), in one plain
+ * sentence for people, with the board's address (`api`, the API base in
+ * use), why, and what to do next. Only a request that found no connection
+ * (a name not found, a connection refused, reset or never made, a
+ * certificate refused) says that this machine cannot reach the board, and
+ * points to "Behind a proxy". A wait that ran out, a redirect the kit
+ * refused and an answer cut off part way each say what happened instead
+ * (BoardError.noAnswer). Null for any other error: the board answered.
+ */
+export function unreachableText(e: unknown, api: string): string | null {
+  if (!(e instanceof BoardError) || e.code !== 'NETWORK') return null;
+  const at = redact(api, 200);
+  const why = e.causeText ? ` (${e.causeText})` : '';
+  switch (e.noAnswer) {
+    case 'timeout':
+      return `The board at ${at} did not answer in time${why}: it may be busy, or this machine's network may be slow; try again in a few minutes.`;
+    case 'redirect':
+      return `The server at ${at} answered with a redirect, which the kit does not follow: check the api setting.`;
+    case 'cut':
+      return `The board at ${at} began to answer, but the answer was cut off${why}: try again in a few minutes.`;
+    default:
+      return `This machine cannot reach the board at ${at}${why}: check its internet connection, and if it reaches the internet only through a proxy, see "Behind a proxy" in README.md.`;
+  }
+}
+
+/**
+ * What kind of no answer a BoardError NETWORK was, in a few words for a line
+ * that points to unreachableText's sentence ("this machine cannot reach the
+ * board", "the board did not answer in time", ...). Null for any other error.
+ */
+export function noAnswerWords(e: unknown): string | null {
+  if (!(e instanceof BoardError) || e.code !== 'NETWORK') return null;
+  const words: Record<NoAnswer, string> = {
+    connect: 'this machine cannot reach the board',
+    timeout: 'the board did not answer in time',
+    redirect: 'the board\'s address answered with a redirect, which the kit does not follow',
+    cut: 'the board\'s answer was cut off part way'
+  };
+  return words[e.noAnswer ?? 'connect'];
+}
+
+/**
  * A create (an offer or a take) that failed. `mayExist`: a send of it got no
  * answer, or a server error, or an answer the kit cannot read, so the board
  * may have made the row all the same; the store keeps its pending entry, and
@@ -215,7 +262,7 @@ export class CreateError extends BoardError {
 
   constructor(from: BoardError, o: { kind: 'offer' | 'take'; tokenHash: string; mayExist: boolean; created?: { id: number; token: string | null } | null }) {
     const prefix = `${from.code}: `;
-    super(from.code, from.status, from.retryable, from.retryAfter, from.reason, from.message.startsWith(prefix) ? from.message.slice(prefix.length) : from.message);
+    super(from.code, from.status, from.retryable, from.retryAfter, from.reason, from.message.startsWith(prefix) ? from.message.slice(prefix.length) : from.message, from.causeText, from.noAnswer);
     this.name = 'CreateError';
     this.kind = o.kind;
     this.tokenHash = o.tokenHash;
@@ -630,19 +677,28 @@ export class BoardClient {
     if (signal?.aborted) throw aborted();
     const ctl = new AbortController();
     const stop = () => ctl.abort();
-    const timer = setTimeout(stop, req.timeoutMs ?? this.#timeoutMs);
+    const limit = req.timeoutMs ?? this.#timeoutMs;
+    const timer = setTimeout(stop, limit);
     signal?.addEventListener('abort', stop, { once: true });
     let res: Response;
     let text: string;
+    let began = false;
     try {
       res = await this.#fetch(url, {
         method: req.method, headers, signal: ctl.signal, redirect: 'error',
         body: req.body === undefined ? undefined : JSON.stringify(req.body)
       });
+      began = true;
       text = await res.text();
-    } catch {
+    } catch (e) {
       if (signal?.aborted) throw aborted();
-      throw new BoardError('NETWORK', 0, true, null, null, ctl.signal.aborted ? 'The board did not answer in time' : 'Could not reach the board');
+      // No answer: still NETWORK (and retried as before), now with why, as Node told it, or the wait that ran out,
+      // and what kind of no answer it was: the wait ran out, an answer began and was cut off, a redirect refused, no connection.
+      const late = ctl.signal.aborted;
+      const why = late ? timedOutText(limit) : fetchCause(e);
+      const kind: NoAnswer = late ? 'timeout' : began ? 'cut' : /\bredirect\b/i.test(why) ? 'redirect' : 'connect';
+      const what = late ? 'The board did not answer in time' : 'Could not reach the board';
+      throw new BoardError('NETWORK', 0, true, null, null, why ? `${what} (${why})` : what, why || null, kind);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', stop);
@@ -695,7 +751,7 @@ export class BoardClient {
         const ms = i < retries ? this.#delayOf(last, i, p) : null;
         if (ms == null) throw last;
         i++;
-        this.#log(`board: ${what} failed (${last.code}${last.status ? `, ${last.status}` : ''}); sending it again in ${(ms / 1000).toFixed(1)} s (retry ${i} of ${retries})`);
+        this.#log(`board: ${what} failed (${last.code}${last.status ? `, ${last.status}` : ''}${last.causeText ? `, ${last.causeText}` : ''}); sending it again in ${(ms / 1000).toFixed(1)} s (retry ${i} of ${retries})`);
         await this.#sleep(ms, p.signal);
         if (p.signal?.aborted) throw aborted();
         if (!unknown || resend === 'always') break;

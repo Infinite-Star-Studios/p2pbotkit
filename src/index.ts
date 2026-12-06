@@ -35,7 +35,7 @@ import { SafetyError, SAFETY } from './errors.js';
 import { redactedLog, errorText, redact, type LogFn } from './redact.js';
 import { loadKeys, readSecretFile, knownRoleProblem, type LoadedKeys } from './keys.js';
 import { openStore, type KitStore } from './store.js';
-import { BoardClient, BoardSession, sleep as realSleep, type SleepFn } from './board.js';
+import { BoardClient, BoardSession, sleep as realSleep, noAnswerWords, unreachableText, type SleepFn } from './board.js';
 import { devnetFaucet, type FaucetOutcome } from './faucet.js';
 import { phaRpc, PhaReader, balanceOf, type PhaRpc } from './pha.js';
 import { baseClient, BaseReader, type BaseClient } from './base.js';
@@ -104,6 +104,8 @@ export interface KitInternals {
   storeKeyFile?: string | null;
   /** Long-poll wait, seconds (default 25). */
   pollWaitS?: number;
+  /** How long one board request may take before it counts as unanswered, ms (default 15 s). */
+  boardTimeoutMs?: number;
 }
 
 // ── The kit ──────────────────────────────────────────────────────────────────
@@ -242,7 +244,7 @@ export async function createKit(o: KitOptions): Promise<Kit> {
     }
     if (!apiKey) throw new SafetyError(SAFETY.KEY_FILE, `The API key file ${o.apiKeyFile} is empty.`);
   }
-  const board = new BoardClient({ network, api: o.api ?? DEFAULT_API, apiKey, fetch: io.fetch, log, sleep });
+  const board = new BoardClient({ network, api: o.api ?? DEFAULT_API, apiKey, fetch: io.fetch, log, sleep, ...(io.boardTimeoutMs ? { timeoutMs: io.boardTimeoutMs } : {}) });
 
   // /config is display only: its keeper addresses can only add a refusal of the bot's own key (check 68).
   let config: P2PConfig | null = null;
@@ -390,6 +392,8 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
   } catch { /* reported by the clock item */ }
   const clock = await checks.chainClock(x.deps);
   add('clock', clock.ok ? null : clock.problem, `This machine's clock is within ${CLOCK_SKEW_MAX / 60} minutes of Base's newest block.`);
+  // A /config that got no answer is said in one sentence that names what happened (unreachableText); /me is then not asked.
+  let unanswered: string | null = null;
   try {
     const c = await x.board.config(SETUP_CALL);
     if (!c.enabled) fail('board', `P2P is off on ${x.network} at this board.`);
@@ -397,9 +401,12 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
     const role = knownRoleProblem(x.keys.address, keeperForbid(c));
     if (role) fail('keys', role, SAFETY.KEY_ROLE);
   } catch (e) {
-    fail('board', `Could not read the board's /config (${errorText(e)}).`);
+    unanswered = noAnswerWords(e);
+    fail('board', unreachableText(e, x.board.api) ?? `Could not read the board's /config (${errorText(e)}).`);
   }
-  if (x.board.keyed) {
+  if (x.board.keyed && unanswered) {
+    fail('api key', `Not read: ${unanswered} (see the board item).`);
+  } else if (x.board.keyed) {
     try {
       const me = await x.board.me(SETUP_CALL);
       const paused = [me.noShows.taker.pausedUntil, me.noShows.maker.pausedUntil].filter((v): v is number => v != null && v * 1000 > x.now());
@@ -422,10 +429,11 @@ export type { Policy, ResolvedPolicy, StepResult, StepAction, StepOutcome, Claim
 export { Taker, planFill, MAX_LEGS, MAX_TAKES } from './flows/taker.js';
 export { InstantSeller } from './flows/instant.js';
 export type { FillLeg, FillPlan } from './flows/taker.js';
-export { BoardClient, BoardSession, OfferPoller, TradePoller, CreateError, BOARD_ERRORS, retryRuleOf } from './board.js';
+export { BoardClient, BoardSession, OfferPoller, TradePoller, CreateError, BOARD_ERRORS, retryRuleOf, unreachableText } from './board.js';
 export { devnetFaucet, faucetClaimLines } from './faucet.js';
 export type { FaucetOutcome, FaucetClaim } from './faucet.js';
 export { SafetyError, BoardError, SAFETY, isSafetyError, isBoardError } from './errors.js';
+export type { NoAnswer } from './errors.js';
 export { CHECK_CODES, DONE_ELSEWHERE, instantBuyerLockProblem, instantWindowProblem, instantSwapReadsProblem } from './checks.js';
 export type { Problem, CheckId } from './checks.js';
 export { SIGNER_CODES } from './signer.js';

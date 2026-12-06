@@ -7,6 +7,44 @@ addresses it refuses, the contracts it checks against) is a patch release;
 one that changes what the kit does, its checks or its configuration is a
 minor release. To upgrade, follow `examples/README.md`, "Upgrading the kit".
 
+## Unreleased
+
+A request that gets no answer now says why. No trade, check, retry or
+setting changes.
+
+- The board's `NETWORK` error keeps its code and its retries, and its
+  message now ends with the cause Node gave: its code and its message, cut
+  to about 120 characters and redacted (never a URL query, a header, an API
+  key or a token), for example `NETWORK: Could not reach the board
+  (ENOTFOUND: getaddrinfo ENOTFOUND apiops.saturnx.cc)`, or the wait that
+  ran out (`The board did not answer in time (timed out after 15 s)`). A
+  certificate that is not valid yet, or no longer (`CERT_NOT_YET_VALID`,
+  `CERT_HAS_EXPIRED`), adds that this machine's clock may be wrong
+  (`date -u` shows it). The new `BoardError.causeText` holds the cause
+  alone.
+- The board's retry log line carries the same cause: `board: GET
+  /v1/prices/reference failed (NETWORK, ENOTFOUND: getaddrinfo ENOTFOUND
+  apiops.saturnx.cc); sending it again in 1.0 s (retry 1 of 5)`.
+- The Phantasma RPC says why the same way (`Phantasma getAccount: no answer
+  (ENOTFOUND: ...)`, where it named only `TypeError`), and an answer cut off
+  half way now counts as no answer instead of "not JSON". So do the Base
+  RPC (`HTTP request failed (ECONNREFUSED: ...)`, also in the chain id
+  check at start and in the read right before a send) and the devnet
+  faucet's "asking again" line. The cause is only ever Node's own error:
+  an RPC's own error answer, which may echo its URL or key, adds nothing.
+- `preflight()`'s `board` item, the example bots' dry run and the faucet
+  script say a request that got no answer in one sentence, with the board's
+  address and the cause; the new export `unreachableText()` words it, and
+  the new `BoardError.noAnswer` says what kind of no answer it was. Only no
+  connection (DNS, a connection refused or reset, a certificate) says that
+  this machine cannot reach the board and points to "Behind a proxy" in
+  `README.md`. A wait that ran out says that the board did not answer in
+  time (it may be busy), a redirect the kit refused says to check the `api`
+  setting, and an answer cut off part way says so. The preflight then does
+  not ask `/me` (its `api key` item points to the `board` item), and the dry
+  run does not read the feed or the reference price once the offers got no
+  answer.
+
 ## 0.3.1 (21 November 2026)
 
 C's per-lock maximum and mainnet's USDC bound in the pins, raised by the

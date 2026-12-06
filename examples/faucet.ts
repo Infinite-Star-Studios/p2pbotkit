@@ -18,7 +18,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { BoardClient } from '../src/board.js';
+import { BoardClient, noAnswerWords, unreachableText } from '../src/board.js';
 import { devnetFaucet, faucetClaimLines } from '../src/faucet.js';
 import { BoardError, SafetyError } from '../src/errors.js';
 import { DEFAULT_API } from '../src/pins.js';
@@ -43,8 +43,8 @@ function waitText(s: number): string {
   return `${s} seconds`;
 }
 
-/** A faucet refusal in plain words. */
-export function faucetRefusalText(e: unknown): string {
+/** A faucet refusal in plain words; `api`, the board in use, names it when a request got no answer (unreachableText). */
+export function faucetRefusalText(e: unknown, api?: string): string {
   if (e instanceof BoardError) {
     const later = e.retryAfter != null ? ` Try again in ${waitText(e.retryAfter)}.` : '';
     switch (e.code) {
@@ -61,8 +61,14 @@ export function faucetRefusalText(e: unknown): string {
         return `The faucet is running low and sends nothing for now.${later || ' Try again in an hour.'}`;
       case 'RATE_LIMITED':
         return `The board asks this connection to slow down.${later}`;
-      case 'NETWORK':
-        return `The board could not be reached (${redact(e.message, 200)}).`;
+      case 'NETWORK': {
+        // With the board's address: unreachableText's sentence. Without it: what happened, in a few words.
+        const said = api ? unreachableText(e, api) : null;
+        if (said) return said;
+        const words = noAnswerWords(e) ?? 'the board could not be reached';
+        const why = e.causeText && e.noAnswer !== 'redirect' ? ` (${e.causeText})` : '';
+        return `${words.charAt(0).toUpperCase()}${words.slice(1)}${why}.`;
+      }
       default:
         return `The board refused the claim: ${redact(e.message, 300)}`;
     }
@@ -119,7 +125,7 @@ export async function main(o: { argv?: readonly string[]; out?: (line: string) =
       out(`Each address is served once every ${i.perAddressHours} hours; ${i.leftToday} claims are left today.`);
       return 0;
     } catch (e) {
-      out(faucetRefusalText(e));
+      out(faucetRefusalText(e, board.api));
       return 1;
     }
   }
@@ -133,7 +139,7 @@ export async function main(o: { argv?: readonly string[]; out?: (line: string) =
     out('The transactions confirm within a minute or two; the bot\'s preflight (npm run seller -- --dry-run) shows the balances.');
     return 0;
   } catch (e) {
-    out(faucetRefusalText(e));
+    out(faucetRefusalText(e, board.api));
     return e instanceof SafetyError ? 2 : 1;
   }
 }
