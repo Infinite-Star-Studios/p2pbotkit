@@ -12,6 +12,7 @@
     "usePermit": true,
     "sizeFromBalances": false,
     "sizeEveryS": null,
-    "holdBack": {}
+    "holdBack": {},
+    "rebuy": {}
   }
 }

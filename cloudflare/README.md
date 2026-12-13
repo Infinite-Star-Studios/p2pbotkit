@@ -75,6 +75,14 @@ store alone. So a bot moves only once it has nothing running:
 4. Set it up here, below, with the same key files (or new ones, with the
    funds moved over). Its store here starts empty.
 
+With `rebuy`, what the bot keeps starts again from 0 here: it is counted
+from the trades in the bot's store, and the store here has none of the old
+ones. So before step 1, read what each entry keeps in what the bot says
+where it runs now: each look's sentence says it, "Kept for rebuy: ..." (on
+another Worker, the last look in `status` says it too; a dry run is for a
+stopped bot). Let the bids spend it (or buy those tokens by hand). Here,
+set each entry's `since` to the time of the move.
+
 ## Set it up
 
 All commands run in this folder (`cloudflare/`).
@@ -283,7 +291,7 @@ lines rather than JSON. Replace `<url>` with the Worker's address.
 
 | Call | What it does |
 |---|---|
-| `GET <url>/status` | Every bot: stopped, running or stopping; its addresses, open offers, the last and the next look at its balances (with `sizeFromBalances`), its prices (with an entry that tracks SOUL's price: each source's last price and its time, whether its key is set and whether its last read sent it, a failure and since when, and its next read, never before now; then each such entry's price now, the offer it is listed as and at what price, or why it has no price, and after a stop no price and no offer), running trades, last failure and latest lines. |
+| `GET <url>/status` | Every bot: stopped, running or stopping; its addresses, open offers, the last and the next look at its balances (with `sizeFromBalances`; with `rebuy`, what it keeps), its prices (with an entry that tracks SOUL's price: each source's last price and its time, whether its key is set and whether its last read sent it, a failure and since when, and its next read, never before now; then each such entry's price now, the offer it is listed as and at what price, or why it has no price, and after a stop no price and no offer), running trades, last failure and latest lines. |
 | `GET <url>/bots/market/logs?n=200` | The bot's latest lines (the ones since the object last started; Cloudflare's logs keep them all). |
 | `POST <url>/bots/market/dry-run` | What it would list and take now; sends nothing. A stopped bot only (it opens the bot's store). |
 | `POST <url>/bots/market/start` | The preflight, then it runs. Mainnet: the body `{"mainnet": true}`. |
@@ -328,15 +336,28 @@ address.
   rules and the limits). Then
   `npm run check-config`, which now says `lists at most:` for each offer,
   and `npm run deploy`. The first session after a start, and after a deploy
-  that changed an offer or `holdBack`, looks at the balances at once. After
-  that the bot looks every `sizeEveryS` seconds (an hour unless you set
-  it): the object keeps the time of the last look, so a new session every
-  6 minutes does not look again. `status` shows the last look, what it
-  said, the next one, and each open offer with the amount it was listed
-  at. An offer whose size changes is cancelled and
-  listed under a new number. Before you set the option back to `false`,
-  put each `total` back to an amount the bot holds: without the option
-  every offer is listed at its `total` as written.
+  that changed an offer, `holdBack` or `rebuy`, looks at the balances at
+  once. After that the bot looks every `sizeEveryS` seconds (an hour unless
+  you set it): the object keeps the time of the last look, so a new session
+  every 6 minutes does not look again. `status` shows the last look, what
+  it said, the next one, and each open offer with the amount it was listed
+  at. An offer whose size changes is cancelled and listed under a new
+  number. With `rebuy` (`../examples/README.md`, "Keeping a sale's USDC for
+  chosen bids (rebuy)"), `npm run check-config` says what it keeps for
+  which bids, the last look in `status` says what it keeps now, and the
+  bot's lines name each sale whose USDC it keeps; a take on a bid that
+  would spend USDC kept for other tokens waits, and has that bid looked at
+  at the next sync, as on a machine. While a sale's USDC is on its way,
+  the 10 minutes that hold the bids count from the trade records, so a new
+  session ends them when one run on a machine would. `npm run check-config`
+  also says when two entries of `rebuy` buy the same token.
+  Each session also takes in a sale that ended in the 3 minutes before it
+  started, so a sale near the end of a session can be named by two
+  sessions, and its bids looked at by both; one that ended while no
+  session ran, longer before, reaches its bids at the next timed look.
+  Before you set the option back to `false`, put each `total` back to an
+  amount the bot holds: without the option every offer is listed at its
+  `total` as written.
 - **Offers that track SOUL's price** (`track`, in step 1): each session
   prices them on its first turn, once run() has started, then every minute.
   The object has one price feed for all its bots: it reads each source at

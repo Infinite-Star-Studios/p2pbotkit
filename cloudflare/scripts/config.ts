@@ -11,6 +11,7 @@ import { loadBots, PRICE_KEY_SECRETS } from '../src/fleet.js';
 // the very ones its dry run and its sessions use.
 import { describeOffer, sizingWords, plainAmount, lowestListed, trackedSources } from '../../examples/seller-bot.js';
 import { KEYED_SOURCES, type PriceKeys } from '../../examples/soul-price.js';
+import { rebuyWarnings, rebuySharedWords } from '../../examples/rebuy.js';
 import { P2P_CONFIG } from '../../src/index.js';
 import { USDC_DECIMALS } from '../../src/pins.js';
 
@@ -28,10 +29,13 @@ export interface BotsFile {
 /**
  * Read and check bots.json: each bot's config as the Worker checks it, its
  * offers in words (a bid that tracks a price with the lowest price it lists
- * at), and the secrets it needs (with the Worker-wide keys of the price
+ * at; with sizeFromBalances, the sizing first, with what rebuy keeps, an
+ * entry of rebuy that no new sale adds to, and one whose since is still to
+ * come at `now`; after the orders, entries of rebuy that buy the same
+ * token), and the secrets it needs (with the Worker-wide keys of the price
  * sources it tracks, which are optional).
  */
-export function readBotsFile(file: string): BotsFile {
+export function readBotsFile(file: string, now: number = Date.now()): BotsFile {
   if (!existsSync(file)) {
     return { ok: false, minified: null, lines: [`${file} is missing. Make it from the template, then add your bots' offers: cp bots.example.json bots.json`] };
   }
@@ -55,10 +59,16 @@ export function readBotsFile(file: string): BotsFile {
     lines.push(`${b.name} (${b.cfg.network}):`);
     if (b.cfg.offers.length === 0 && b.cfg.take.length === 0) lines.push('  lists and takes nothing: add its offers, bids or orders');
     // With sizeFromBalances an offer's total is the most it lists: said, so that totals written for an earlier balance
-    // are seen before the deploy.
+    // are seen before the deploy. With rebuy, what it keeps for which bids, an entry no new sale adds to (a token the
+    // config sells no more), and an entry whose since is still to come. A rebuy without the option never gets here: the
+    // config's own check refuses it, as the Worker does.
     const sized = b.cfg.sizeFromBalances === true;
-    if (sized) lines.push(`  ${sizingWords(b.cfg, usdc).replace(/^S/, 's')}`);
-    else if (b.cfg.sizeEveryS !== null || Object.keys(b.cfg.holdBack).length > 0) lines.push('  sizeEveryS and holdBack do nothing here: sizeFromBalances is not true');
+    if (sized) {
+      lines.push(`  ${sizingWords(b.cfg, usdc).replace(/^S/, 's')}`);
+      for (const l of rebuyWarnings(b.cfg, now)) lines.push(`  ${l}`);
+    } else if (b.cfg.sizeEveryS !== null || Object.keys(b.cfg.holdBack).length > 0) {
+      lines.push('  sizeEveryS and holdBack do nothing here: sizeFromBalances is not true');
+    }
     const least = plainAmount(P2P_CONFIG[b.cfg.network].base.usdcMin, USDC_DECIMALS);
     for (const w of b.cfg.offers) {
       lines.push(`  ${sized ? 'lists at most' : 'keeps listed'}: ${describeOffer(w, usdc)}`);
@@ -68,6 +78,8 @@ export function readBotsFile(file: string): BotsFile {
       }
     }
     for (const t of b.cfg.take) lines.push(`  every ${t.everyS} s: ${t.side} up to ${t.amount} ${t.symbol} at ${t.side === 'buy' ? 'most' : 'least'} ${t.limit} ${usdc}`);
+    // With rebuy: entries that buy the same token, whose past buys a change of one charges to the other again.
+    if (sized) for (const l of rebuySharedWords(b.cfg.rebuy ?? {}, usdc)) lines.push(`  rebuy: ${l}`);
     if (b.cfg.network === 'mainnet' && !b.cfg.baseRpc) lines.push('  baseRpc: none; on mainnet give it a Base RPC of your own (Cloudflare\'s addresses are shared, and the public RPC limits each address)');
     const apiKey = b.cfg.offers.some((w) => w.mode === 'instant') ? `${b.prefix}_API_KEY (needed: it lists an instant offer)` : `${b.prefix}_API_KEY (recommended)`;
     // The keys of the price sources it tracks that take one: secrets of the whole Worker, one each, which every bot shares.

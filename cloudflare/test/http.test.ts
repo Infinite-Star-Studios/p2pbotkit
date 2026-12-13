@@ -2,7 +2,8 @@
  * The control API (src/http.ts): every call needs the control token (none
  * set: every call refused), the routes reach the fleet's calls, a start's
  * mainnet yes is only {"mainnet": true}, and ?text answers in lines (with
- * the prices of a bot whose entries track SOUL's price).
+ * the prices of a bot whose entries track SOUL's price, and the whole last
+ * look of a bot with rebuy).
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -136,6 +137,20 @@ describe('the routes', () => {
     assert.match(await (await handle(req('/bots/market/start?text', { method: 'POST' }), TOKEN, f)).text(), /^Error: no yes/m);
     assert.match(await (await handle(req('/bots/market/halt?text', { method: 'POST' }), TOKEN, f)).text(), /halted\nRunning trades: #40/);
     assert.doesNotMatch(s, /SOUL price from|price step/, 'nothing of prices for bots that track none');
+  });
+
+  test('?text: a bot with rebuy prints its last look whole, with what it keeps for which bids', async () => {
+    const look = 'Sized the offers from the balances: 1 listed again, 2 left as listed. Kept for rebuy: 30 USDC from SOUL sales, to buy SOUL; 15 USDC from C sales, to buy C; 15 USDC from C sales, to buy RA (the bot holds 12.5 USDC of it now). The next look is in 3600 s.';
+    const sizing = { everyS: 3600, lastLookAt: '2026-12-07T01:00:00.000Z', nextLookAt: '2026-12-07T02:00:00.000Z', lastLook: look };
+    const f: FleetApi = {
+      ...fake(),
+      status: () => ({ status: 200, body: { ok: true, bots: [{ name: 'market', network: 'mainnet', mode: 'running', since: '2026-12-07T00:00:00Z', secrets: 'set', openOffers: [6, 7, 8], sizing }] } })
+    };
+    const s = await (await handle(req('/status?text'), TOKEN, f)).text();
+    assert.deepEqual(s.split('\n').filter((l) => l.includes(' look')), [
+      '  offers sized from the balances every 3600 s: last look 2026-12-07T01:00:00.000Z, next 2026-12-07T02:00:00.000Z',
+      `  last look: ${look}`
+    ]);
   });
 
   test('?text: a bot whose entries track SOUL\'s price, under its other lines: each source (its key named, never shown, and whether its last read sent it), then each entry as its last price step left it', async () => {

@@ -80,6 +80,32 @@ refusal are the same.
   look across sessions (`TradeSession.sized`), and `status` shows it.
   `examples/README.md`, "Offers sized from the balances", has the rules.
   With the option off every bot behaves as before.
+- The runner: `rebuy` (with `sizeFromBalances`) keeps a percent of the USDC
+  each sale of a token brings in, after the fee, for the bids of the tokens
+  it names, from a time it names: with
+  `{"SOUL": {"buy": {"SOUL": 100}, "since": "..."}}` the USDC of SOUL sales
+  is listed only by the SOUL bid, and with
+  `{"C": {"buy": {"C": 50, "RA": 50}, "since": "..."}}` half of the USDC of
+  C sales goes to the C bid and half to the RA bid. What is not kept is
+  shared by every bid, as before. The bot works it out at each look from
+  its own trade records (nothing new is stored), looks at those bids within
+  a minute after such a sale's USDC comes in, and lowers a recurring buy
+  order of another token to what is not kept, holding back no more than
+  that for it at a look. Only the trades made with the bot's current keys
+  count. A move to another host, or a new data folder, starts what it keeps
+  again from 0. A bid listed again keeps what its old listing held, and a
+  buy whose USDC lock never landed (the trade's journal says so) is given
+  back. A recurring buy order lowered under one trade takes nothing. A dry
+  run, and `npm run check-config` on Cloudflare, also say when two entries
+  buy the same token: a buy is charged to them in the order of `rebuy`. A
+  take on a bid that would spend USDC kept for other tokens is held, never
+  declined (the board cancels a take left unanswered for 2 minutes). Such a
+  take has its bid looked at at the next sync. In one run, a listed bid
+  gets these looks at most once every 5 minutes. Each look's sentence, and
+  so `status` on Cloudflare, says what is kept; on Cloudflare a deploy that
+  changes `rebuy` looks at the balances at once. `examples/README.md`,
+  "Keeping a sale's USDC for chosen bids (rebuy)", has the rules. Without
+  `rebuy` every bot behaves as before.
 - The runner: a SOUL offer or bid can track SOUL's price on sources
   outside the board, with a `track` in place of its `price` (the board
   publishes no reference price for SOUL, so a `follow` cannot price it).

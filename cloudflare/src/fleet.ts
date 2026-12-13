@@ -353,8 +353,15 @@ const usdcOf = (cfg: HostedBotConfig) => P2P_CONFIG[cfg.network].base.usdcSymbol
  */
 interface Sized { of: string; at: number; lookedAt: number; said: string }
 
-/** What a kept look was made for: the offers and what is held back. Another value, and the next session looks at once. */
-const sizedOf = (cfg: HostedBotConfig): string => JSON.stringify([cfg.offers, cfg.holdBack ?? {}]);
+/**
+ * What a kept look was made for: the offers, what is held back, and what rebuy keeps for which bids. Another value,
+ * and the next session looks at once. rebuy counts only when it names something, so a bot without it keeps the look
+ * it had before rebuy came (and a config kept before then, which has no such key, reads as one without it).
+ */
+const sizedOf = (cfg: HostedBotConfig): string => {
+  const rebuy = cfg.rebuy ?? {};
+  return JSON.stringify(Object.keys(rebuy).length > 0 ? [cfg.offers, cfg.holdBack ?? {}, rebuy] : [cfg.offers, cfg.holdBack ?? {}]);
+};
 
 /** A time in ms as ISO text, or null when it is not one. */
 const isoOf = (ms: unknown): string | null => (typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toISOString() : null);
@@ -592,7 +599,8 @@ export class Fleet {
   /**
    * When the bot's offers were last sized from the balances (sizeFromBalances), kept across sessions for the config
    * deployed now: without it every session, about ten an hour, would look at the balances at its start. A changed
-   * offer or holdBack makes the next session look at once. The look's own time and sentence are kept for status.
+   * offer, holdBack or rebuy makes the next session look at once. The look's own time and sentence (with rebuy, what
+   * it keeps) are kept for status.
    */
   #sized(def: Runnable) {
     const key = `size:${def.name}`;
@@ -1098,7 +1106,7 @@ export class Fleet {
         // An entry that tracks SOUL's price: one look through the fleet's own reader (GETs of the price sources only). It
         // reads the sources that are due, from here, and shows the others as the feed keeps them, with their times; the
         // first session after a start reads none again early.
-        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused, host: HOST_NAME, ...(tracksPrice(def.cfg) ? { prices: this.#prices() } : {}) });
+        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused, host: HOST_NAME, now: () => this.#host.now(), ...(tracksPrice(def.cfg) ? { prices: this.#prices() } : {}) });
       });
       return reply(200, { name, wouldStart: code === 0, lines });
     } catch (e) {

@@ -126,6 +126,7 @@ before anything is read or sent.
 | `sizeFromBalances` | `false` | `true`: the bot lists each offer at what it holds, never more than the offer's `total`, and looks at its balances again every `sizeEveryS` seconds ("Offers sized from the balances", below). `false`: every offer is listed at its `total` as written, whatever the bot holds. |
 | `sizeEveryS` | `null` (3600 s, an hour) | With `sizeFromBalances`: the seconds between two looks at the balances, a whole number from 300 to 86400. Without it, it does nothing. |
 | `holdBack` | `{}` | With `sizeFromBalances`: amounts the bot holds back from its offers, by token, as text: `{"KCAL": "100", "USDC": "20"}` (`C`, `RA`, `TAZ`, `SOUL`, `KCAL`; `USDC` is for the buy offers; `"0"` is none). On KCAL and SOUL it comes besides what a seller's lock needs on top. Without `sizeFromBalances`, it does nothing. |
+| `rebuy` | `{}` | With `sizeFromBalances`: by token sold, the percent of each sale's USDC kept to buy each token, and the time its sales count from: `{"SOUL": {"buy": {"SOUL": 100}, "since": "2026-12-07T00:00:00Z"}}` ("Keeping a sale's USDC for chosen bids", below). Each token in `buy` needs a bid or a buy order; without `sizeFromBalances` the config is refused. |
 | `priceKeyFiles` | none | For the entries that track SOUL's price: the key files of the price sources that take a key, `{"coinmarketcap": "<file>", "coingecko": "<file>"}`, each mode 0600 and holding the key alone. Optional: a source without a key is read on its keyless API ("Offers that track SOUL's price", below). |
 
 An offer (in `offers` or `bids`):
@@ -211,6 +212,8 @@ Sell offers of one token share that token's balance, and every buy offer
 shares the USDC, in the config's order: the first lists what it asks for,
 the next what is left. So after a sale from an earlier one, the next look
 fills that one up again and lists the later ones again at what is left.
+`rebuy` keeps a part of the USDC of the sales you name for the bids of the
+tokens you name instead ("Keeping a sale's USDC for chosen bids", below).
 
 - An offer a take is waiting on is not cancelled, since the cancel would
   cancel that take: the bot looks at it again a minute later, three times
@@ -237,6 +240,190 @@ fills that one up again and lists the later ones again at what is left.
 - Before you turn the option off, put each `total` back to an amount the
   bot holds: without the option every offer is listed at its `total` as
   written.
+
+## Keeping a sale's USDC for chosen bids (rebuy)
+
+With `sizeFromBalances` every bid shares the USDC in the config's order,
+so the USDC a sale brings in goes to the first bid that can list more.
+When a SOUL sale pays 30 USDC and the C bid comes first, the C bid lists
+it. `rebuy` keeps a part of that USDC for the bids of the tokens you name
+instead, by percent:
+
+    "rebuy": {"SOUL": {"buy": {"SOUL": 100}, "since": "2026-12-07T00:00:00Z"}}
+
+From `since` on, all the USDC each SOUL sale brings in, after Saturn's
+fee, is kept to buy SOUL: the SOUL bid lists it, and no other bid is
+sized from it. The key is the token sold; `buy` gives, by token bought,
+the percent of each sale's USDC kept to buy it; and `since` is the time
+its sales count from, with its zone. Other forms:
+
+- `"SOUL": {"buy": {"RA": 50, "C": 50}, ...}`: half of the USDC of each
+  SOUL sale is kept to buy RA, and half to buy C.
+- `"C": {"buy": {"C": 25, "RA": 25, "SOUL": 25, "KCAL": 25}, ...}`: a
+  quarter of the USDC of each C sale is kept to buy each of the four.
+- `"TAZ": {"buy": {"TAZ": 60}, ...}`: 60% of the USDC of each TAZ sale is
+  kept to buy TAZ, and the other 40% is shared by every bid.
+- The USDC of a token with no entry is shared by every bid, as before.
+
+A percent is a JSON number above 0 and at most 100, with at most two
+decimals (`33.33`), and the percents of one entry add up to 100 at most.
+Each token in `buy` needs a bid, or a recurring buy order (`take` with
+`maxPrice`). `rebuy` needs `"sizeFromBalances": true`: without it the
+config is refused.
+
+What it counts:
+
+- A sale counts from the moment its secret leaves the bot: the bot's own
+  claim of the USDC, or the secret given to Saturn's keeper. It counts
+  what the bot receives: what the buyer pays, less the fee the board
+  showed. Each part is rounded down to a millionth of a USDC, and what
+  the rounding leaves is shared. A sale whose tokens come back to the bot
+  counts nothing.
+- A buy of a token in `buy` (a take on the bot's bid, or one of its own
+  takes) takes from what is kept for that token from the moment the take
+  exists, and gives it back if the take ends, or the board says it is
+  refunding, before the bot locks its USDC, or if its USDC is refunded. A
+  lock that the bot sent but that never landed (Base refused it, or it
+  reverted, as the trade's journal says) counts as no lock. A buy made
+  before a sale takes nothing from that sale. A buy whose USDC was locked
+  and whose trade ended while the board could not be read stays charged,
+  even when Saturn's keeper refunded its USDC: the bot's record does not
+  say so.
+- What is kept is never below 0. It is counted from the trades, not read
+  from the balance, so it can be more than the bot holds: when the USDC
+  falls for another reason (you move some out, say), it stays kept. The
+  bids still never draw on more than the bot holds. The USDC the bot
+  holds covers what is kept first, in the order of `rebuy` and of each
+  `buy`; the other bids list what is left, if anything, and each look's
+  sentence says how much of what is kept the bot holds. USDC that comes
+  in later covers what is kept first. `holdBack.USDC` comes off what is
+  left once one order of each recurring buy order is held back (below):
+  off the shared USDC first, then off what is kept, the last first.
+- The bot works this out at each look from its own trade records. Nothing
+  new is stored, so a restart, or a new session on Cloudflare, counts the
+  same. Only the trades made with the bot's current keys count: after you
+  change a key, the trades made with the old one count for nothing. A move
+  to another host, or a new data folder, starts again from 0: the new
+  store has none of the old trades. So before a move, read what each entry
+  keeps in what the running bot says (each look's sentence says it:
+  "Kept for rebuy: ..."; a dry run is for a stopped bot), let the bids
+  spend it (or buy those tokens by hand), and after the move set each
+  entry's `since` to the time of the move.
+
+When it lists:
+
+- A bid draws on the USDC kept for its token and on the shared USDC;
+  every other bid draws on the shared USDC alone. All the bids together
+  never list more than the bot could fill. One order of a recurring buy
+  order is held back from what is kept for its token first, then from the
+  shared USDC, and never from what is kept to buy other tokens, which the
+  order cannot spend: that USDC stays with their bids.
+- Once a sale's USDC has come in, the bids it is kept for are looked at
+  within a minute, without waiting for the next look (in one run, a listed
+  bid at most once every 5 minutes for this). The bot says so:
+  "Trade #812 sold 10,050.251 SOUL for 30 USDC after the fee: rebuy keeps that USDC to buy SOUL (30 USDC kept from SOUL sales now)."
+- While a sale's USDC is on its way (its secret has left, its trade has
+  not ended), a bid without a listing is not listed, and a listed bid is
+  not sized: it is looked at again a minute later, three times at most,
+  as for a take that waits. This lasts 10 minutes at most from the first
+  sale whose USDC is on its way: when another sale follows before the
+  first one's trade has ended, the 10 minutes still count from the first.
+  The bot finds that time in its trade records, so a restart, or a new
+  session on Cloudflare, ends the wait at the same time. It says the wait
+  once, even when the sales that make it change.
+- A bid that stays listed holds what was kept for its token before it was
+  listed, less what was bought with it since; listings of one token share
+  that by when each was listed, the oldest first. A sale's USDC that comes
+  in later reaches a bid when it is listed again. A bid listed again keeps
+  what its old listing held, of what is kept and of the shared USDC: only
+  what it lists more draws on what is kept for its token first. So does a
+  bid listed within a minute after its listing was closed (by a look, the
+  price step or the board, or because the config no longer lists it: after
+  you edit the bid, say). Two bids of one token with the same smallest
+  trade are not told apart when they have the same price, follow the
+  reference price the same way, or one of them tracks SOUL's price: a
+  listing of either draws as a new one.
+- Each look's sentence says what is kept: "Kept for rebuy: 30 USDC from
+  SOUL sales, to buy SOUL." (or "Kept for rebuy: nothing now."), with how
+  much of it the bot holds when that is less. A take on the bot's bids
+  that waits for its answer is charged at a look already, and the sentence
+  says so: "Takes on this bot's bids that wait for its answer are charged
+  30 USDC of what SOUL sales kept to buy SOUL; until they are accepted,
+  other takes and the recurring buy orders count that USDC as kept." A dry
+  run adds it to its line for that token.
+- A recurring buy order of another token buys only with what is not kept:
+  before it runs, the bot reads its USDC, and lowers the order's amount or
+  skips it that time, and says why. An order for a token that `rebuy`
+  keeps USDC for can spend that USDC. When the bot holds less than is
+  kept, what is kept counts as far as its USDC covers it, in the order of
+  `rebuy`, as at a look; a take on the bot's bids counts once it is
+  accepted. It counts as soon as the bot has let it through, while the kit
+  accepts it. When the bot's own buys use up its USDC (a USDC lock of its
+  own that landed and whose report the board has not kept yet counts
+  twice), the order takes nothing. Nor does an order lowered under one
+  trade: the token's smallest trade, or what the board's smallest trade of
+  1 USDC buys at the order's limit. The bot says so: "The order to buy 100
+  C takes nothing now: rebuy keeps 30 USDC to buy SOUL, and the rest of
+  this bot's USDC buys less than one trade of C at 0.98 USDC; looking
+  again every 60 s." When a lowered order finds no ask that sells that
+  little, the bot says that, not "No asks".
+- A take on one of the bot's bids is held while it would spend USDC kept
+  for other tokens. When something is kept for other tokens, the bot reads
+  its USDC on Base (3 seconds at most), and holds the take when the take's
+  USDC is more than that, less what its other buys still take and less
+  what that USDC covers of what is kept for other tokens (in the order of
+  `rebuy`, as at a look), or when the balance cannot be read: "Take #N on
+  offer #M waits: rebuy keeps 30 USDC of this bot's USDC to buy SOUL."
+  When the bot's own buys use up its USDC (a USDC lock of its own that
+  landed and whose report the board has not kept yet counts twice),
+  nothing is left for the take, and it waits. It holds the take without a
+  read while a recurring buy order of the bot's is being placed, or while
+  a take the bot sent has had no answer and may exist on the board: their
+  buys are not all in its records yet. A take the bot sent of a buy offer
+  does not hold it: that take sells, and spends no USDC. A take waits too
+  when a buy order of the bot's starts while the bot reads its USDC for
+  that take. So does a take the bot began to look at while a buy order of
+  its own was being placed, even when the order is placed before the bot
+  has decided. Another take on its bids counts once it is accepted: the
+  bot decides on one take at a time, also when the kit asks about several
+  at once, so of two that come in together and do not both fit, the first
+  is accepted and the second waits. It counts as soon as the bot has let it
+  through, while the kit accepts it. A held take is never declined: the
+  kit asks about it again a few seconds later, the board cancels a take
+  left unanswered for 2 minutes, and an unanswered take is not a no-show.
+  A take held for what is kept has its bid looked at at the next sync (in
+  one run, a bid at most once every 5 minutes for this), as the bid's
+  listing holds more than the USDC that is not kept; while a take waits on
+  it, the bid waits too, three looks at most, as for any take. A take on a
+  bid of a token that `rebuy` keeps USDC for may spend that USDC.
+- A bid with an amount per day (`dailyMax`) is never listed again by a
+  look, so what is kept for it waits until it is listed again. So does
+  what is kept for a bid that tracks SOUL's price while it has no price.
+- An entry for a token the config does not sell (no entry in `offers` and
+  no sell order in `take`) is allowed: what it kept from earlier sales is
+  still kept for its bids. A start, a dry run and `npm run check-config`
+  on Cloudflare say so.
+
+Set `since` to the time you turn the entry on. An older time counts older
+sales, whose USDC may have bought other tokens already. A time still to
+come counts no sale before it, and a start, a dry run and
+`npm run check-config` on Cloudflare say so: "rebuy.SOUL: its since
+(2026-12-08T00:00:00Z) is still to come: no SOUL sale counts before it."
+To start an entry again from 0, move its `since` to now; to share its USDC
+again, remove the entry. When you change its percents, move `since` too:
+the bot counts every sale and buy since `since` again, with the new
+percents. A dry run prints, for each token sold and each token it buys,
+what is kept now and what it counted: "Rebuy: 30 USDC kept from SOUL sales
+since 2026-12-07T00:00:00Z, to buy SOUL (1 sale counted, no buy charged)."
+
+A buy is charged to the entries that buy its token in the order of
+`rebuy`, the first entry first. So when two entries buy the same token,
+moving the `since` of the first, or removing it, can change what the second
+keeps, while moving the `since` of the second, or removing it, leaves what
+the first keeps as it is. Changing their order can change what both keep.
+To start them again from 0, move their `since` together, and compare a dry
+run before and after. A dry run, and `npm run check-config` on Cloudflare,
+say when two entries buy the same token.
 
 ## Offers that track SOUL's price
 
@@ -706,12 +893,18 @@ send, and its closing lines count the writes and sends it refused (always 0)
 and name any check a real start would stop on. When a board read gets no
 answer, it says what happened in one sentence and skips the board reads after
 it. With `sizeFromBalances` it prints what a look at the balances would do
-now. It knows what is left of an offer from the board's public list alone
-(asking for one offer is a write), so an offer the board no longer shows is
-printed as kept. With an entry that tracks SOUL's price it also reads that
-entry's price sources once (a board read that got no answer does not skip
-them: they are not the board), and prints what they say and what a start
-would list, reprice or cancel ("Offers that track SOUL's price", above).
+now; with `rebuy` also what is kept for each token, with what it counted, the
+sale whose USDC a start made now would wait for (and until when), and how far
+a recurring buy order would be lowered. When two entries of `rebuy` buy the
+same token, it says so. While that sale's USDC is on its way, a start waits as
+the dry run says, then sizes the bids on the figures of that moment, so what
+it lists can differ from what the dry run prints. It knows what is left of an
+offer from the board's public list alone (asking for one offer is a write), so
+an offer the board no longer shows is printed as kept. With an entry that
+tracks SOUL's price it also reads that entry's price sources once (a board
+read that got no answer does not skip them: they are not the board), and
+prints what they say and what a start would list, reprice or cancel ("Offers
+that track SOUL's price", above).
 
 ## Stopping, restarting
 

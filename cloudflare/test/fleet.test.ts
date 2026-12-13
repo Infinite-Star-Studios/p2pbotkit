@@ -11,7 +11,11 @@
  * cuts, with the Worker-wide price keys sent in their headers alone (a key
  * new to the feed tried at once, a wait its key's 429 set kept, a source
  * whose key was deleted read at once without one), its lines to every bot
- * that reads the source, and status after a stop.
+ * that reads the source, and status after a stop. Last, `rebuy`: the kept
+ * look of a bot without it across the upgrade, and of one whose entry
+ * changes; what a session says of a sale and what its look, status and
+ * ?text say is kept; the accept guard in a hosted session; the dry run,
+ * read at the host's time; and an orphan whose kept config has no such key.
  *
  * No request leaves this process: the process's own fetch fails the tests
  * if anything calls it.
@@ -1985,5 +1989,191 @@ describe('offers that track SOUL\'s price (track): the fleet\'s one feed', () =>
     assert.doesNotMatch(text, /listed as offer/);
     assert.match(text, /^ {2}open offers: none$/m);
     assert.ok(text.split('\n').includes(`  ${SOUL_SELL_WORDS}: no price now (the bot stops: its offers are cancelled); not listed (as of ${pricingOf(w).tracked!.at})`), text);
+  });
+});
+
+describe('rebuy: a sale\'s USDC kept for chosen bids, on a host', () => {
+  const SINCE = '2026-09-21T00:00:00Z';
+  const C_BID = { symbol: 'C', total: '50', min: '2', max: '50', price: '0.98' };
+  const RA_BID = { symbol: 'RA', total: '100', min: '2', max: '50', price: '0.95' };
+  /** The USDC of TAZ sales, all of it, kept to buy RA. */
+  const RA_FROM_TAZ = { TAZ: { buy: { RA: 100 }, since: SINCE } };
+  /** A TAZ offer and two bids, sized from the balances; rebuy when `o` gives it. */
+  const sizedBot = (o: Record<string, unknown> = {}) => devnetBot({ bids: [C_BID, RA_BID], sizeFromBalances: true, sizeEveryS: 3_600, holdBack: { USDC: '20' }, ...o });
+  const said = (w: World, re: RegExp) => w.host.lines.filter((l) => re.test(l));
+  const botOf = (w: World, name = 'market') => (w.fleet.status().body.bots as Array<Record<string, unknown>>).find((b) => b.name === name)!;
+  const TOKEN = 'k'.repeat(TOKEN_MIN);
+  /** The control API in front of a world's fleet, as the Worker serves it. */
+  const api = (w: World): FleetApi => ({
+    status: () => w.fleet.status(), logs: (n, k) => w.fleet.logs(n, k), dryRun: (n) => w.fleet.dryRun(n),
+    start: (n, mainnet) => w.fleet.start(n, { mainnet }), stop: (n) => w.fleet.stop(n), halt: (n) => w.fleet.halt(n)
+  });
+  const statusText = async (w: World) => (await handle(new Request('https://p2p-bots.example.workers.dev/status?text', { headers: { authorization: `Bearer ${TOKEN}` } }), TOKEN, api(w))).text();
+  /**
+   * A TAZ sale of the bot's by hand (no offer of its own): 27.5 TAZ for 30.150753 USDC, which is 30 after the board's
+   * 0.5% fee. Its secret left at `at`, and it ended 30 s later.
+   */
+  const tazSale = (kit: FakeKit, id: number, at: number): LocalTrade => ({
+    id, network: 'devnet', offerId: 4242, role: 'S', maker: false, symbol: 'TAZ', taz: tokenToRaw('TAZ', '27.5').toString(), usdc: '30150753', price: '1096391',
+    myPha: kit.address.pha, myBase: kit.address.base.toLowerCase(), feeShown: 50, secretSentAt: at, txs: {}, status: 'done', createdAt: at - 60_000, updatedAt: at + 30_000, endedAt: at + 30_000
+  });
+
+  /** Move a world's clock a second at a time until `cond` holds. */
+  async function until(w: World, cond: () => boolean, what: string, max = 120): Promise<void> {
+    for (let i = 0; i < max; i++) {
+      if (cond()) return;
+      await w.vt.advance(1_000);
+    }
+    assert.fail(`${what} did not happen`);
+  }
+
+  test('the kept look: a bot without rebuy keeps the one it had before rebuy came; adding an entry, changing its since or a percent, and removing it look at once', async () => {
+    const w = world({ market: sizedBot() });
+    await w.fleet.start('market');
+    const kit = w.kits.get('market')!;
+    await session(w);
+    assert.equal(kit.reads.balances, 1);
+    // What a Worker from before rebuy kept a look for: the offers and holdBack alone. A bot without rebuy has the same value.
+    const cfg = loadBots({ market: sizedBot() }).list[0]!.cfg!;
+    const before = JSON.stringify([cfg.offers, cfg.holdBack]);
+    assert.equal((w.kvMap.get('size:market') as { of: string }).of, before);
+    // Its record as that Worker wrote it (a look 10 minutes ago), and its kept config, which has no rebuy key.
+    const lookedAt = w.vt.now() - 600_000;
+    const old = { of: before, at: lookedAt, lookedAt, said: 'Sized the offers from the balances: 3 listed. The next look is in 3600 s.' };
+    w.kvMap.set('size:market', old);
+    const kept = structuredClone(w.kvMap.get('cfg:market')) as Record<string, unknown>;
+    delete kept.rebuy;
+    w.kvMap.set('cfg:market', kept);
+    // A deploy of this code: the look is still the bot's own, and the next session does not look.
+    const w2 = world({ market: sizedBot() }, {}, w);
+    assert.deepEqual(botOf(w2).sizing, { everyS: 3_600, lastLookAt: new Date(lookedAt).toISOString(), nextLookAt: new Date(lookedAt + 3_600_000).toISOString(), lastLook: old.said });
+    await session(w2);
+    assert.equal(kit.reads.balances, 1, 'no look across the upgrade');
+    // A deploy that adds an entry: the kept look was made without it, so the next session looks at once.
+    const w3 = world({ market: sizedBot({ rebuy: RA_FROM_TAZ }) }, {}, w2);
+    assert.deepEqual(botOf(w3).sizing, { everyS: 3_600, lastLookAt: null, nextLookAt: null, lastLook: null });
+    await session(w3);
+    assert.equal(kit.reads.balances, 2);
+    // The same deploy again: nothing is read.
+    const w4 = world({ market: sizedBot({ rebuy: RA_FROM_TAZ }) }, {}, w3);
+    await session(w4);
+    assert.equal(kit.reads.balances, 2);
+    // Another since, then another percent, then no entry at all: each deploy looks at once.
+    const later = '2026-09-21T12:00:00Z';
+    let v = w4;
+    for (const [n, rebuy] of [{ TAZ: { buy: { RA: 100 }, since: later } }, { TAZ: { buy: { RA: 50 }, since: later } }, undefined].entries()) {
+      v = world({ market: sizedBot(rebuy ? { rebuy } : {}) }, {}, v);
+      assert.equal((botOf(v).sizing as { lastLookAt: string | null }).lastLookAt, null, JSON.stringify(rebuy));
+      await session(v);
+      assert.equal(kit.reads.balances, 3 + n, JSON.stringify(rebuy));
+    }
+    // An empty rebuy names nothing: the look made without an entry stands.
+    v = world({ market: sizedBot({ rebuy: {} }) }, {}, v);
+    await session(v);
+    assert.equal(kit.reads.balances, 5);
+    assert.equal(kit.count('postOffer'), 3, 'nothing listed again: every bid was listed at its total from the first look');
+  });
+
+  test('with rebuy: the session says the sale; its look says what is kept, and so do status and its ?text; a take on another bid that would spend it waits; the dry run of the stopped bot counts it', async () => {
+    const w = world({ market: sizedBot({ sizeEveryS: 300, holdBack: {}, rebuy: RA_FROM_TAZ }) });
+    await w.fleet.start('market');
+    const kit = w.kits.get('market')!;
+    // A sale whose trade ended a minute before the session; the bot holds 12.345 TAZ and 75 mUSDC.
+    kit.trades = [tazSale(kit, 812, T0 - 90_000)];
+    kit.tokens.set('TAZ', tokenToRaw('TAZ', '12.345'));
+    kit.usdc = usdcToRaw('75');
+    const a = w.fleet.alarm();
+    await until(w, () => w.kvMap.has('size:market'), 'the first look');
+    assert.equal(said(w, /\[market\] Trade #812 sold 27\.5 TAZ for 30 mUSDC after the fee: rebuy keeps that mUSDC to buy RA \(30 mUSDC kept from TAZ sales now\)\.$/).length, 1);
+    // The C bid comes first, and lists only what is not kept: 45 mUSDC at 0.98. The RA bid lists the 30 kept for it.
+    assert.deepEqual(kit.calls.filter((c) => c.fn === 'postOffer').map((c) => [(c.arg as OfferInput).symbol, (c.arg as OfferInput).total]), [['TAZ', '12.34'], ['C', '45.91'], ['RA', '31.58']]);
+    const look = (w.kvMap.get('size:market') as { said: string }).said;
+    assert.equal(look, 'Sized the offers from the balances: 3 listed. Kept for rebuy: 30 mUSDC from TAZ sales, to buy RA. The next look is in 300 s.');
+    assert.equal((botOf(w).sizing as { lastLook: string | null }).lastLook, look);
+    const text = await statusText(w);
+    assert.ok(text.split('\n').includes(`  last look: ${look}`), text);
+    // A withdrawal leaves the bot 40 mUSDC. A take on the C bid that would spend the 30 kept to buy RA waits; one that
+    // fits in the other 10 is accepted, and so is one on the RA bid, which may spend them.
+    kit.usdc = usdcToRaw('40');
+    const bid = (symbol: string) => kit.offers.find((o) => o.symbol === symbol && o.closedAt == null)!;
+    const take = (id: number, symbol: string, amount: string, usdc: string) => ({ id, offerId: bid(symbol).id, symbol, taz: tokenToRaw(symbol, amount).toString(), usdc: usdcToRaw(usdc).toString(), status: 'requested' }) as unknown as Trade;
+    const reads = kit.reads.readFunds;
+    assert.equal(await kit.policy!.accept!(take(900, 'C', '20', '19.6'), { offer: bid('C'), checks: { ok: true } }), false, 'held');
+    assert.equal(kit.reads.readFunds, reads + 1, 'the guard read the bot\'s USDC');
+    assert.equal(said(w, new RegExp(`\\[market\\] Take #900 on offer #${bid('C').id} waits: rebuy keeps 30 mUSDC of this bot's mUSDC to buy RA\\.$`)).length, 1);
+    assert.equal(await kit.policy!.accept!(take(901, 'C', '8', '7.84'), { offer: bid('C'), checks: { ok: true } }), true, 'inside the USDC that is not kept');
+    assert.equal(await kit.policy!.accept!(take(902, 'RA', '20', '19'), { offer: bid('RA'), checks: { ok: true } }), true, 'the RA bid may spend what is kept to buy RA');
+    await w.vt.advance(SESSION_MS);
+    await a;
+    // Stopped: its dry run says what is kept, and how it was counted.
+    assert.equal((await w.fleet.stop('market')).status, 200);
+    await session(w);
+    assert.equal(botOf(w).mode, 'stopped');
+    const r = await w.fleet.dryRun('market');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const lines = r.body.lines as string[];
+    assert.ok(lines.some((l) => l.endsWith('; it keeps the mUSDC of its TAZ sales to buy RA (rebuy).')), lines.join('\n'));
+    assert.ok(lines.includes(`[market] Rebuy: 30 mUSDC kept from TAZ sales since ${SINCE}, to buy RA (1 sale counted, no buy charged).`), lines.join('\n'));
+  });
+
+  test('K7 and K8: the dry run reads rebuy at the host\'s time, as its sessions do: a sale whose secret left a minute ago is on its way, and 10 minutes later no longer; a since still to come is said, one that has passed is not', async () => {
+    const dry = async (x: World): Promise<string[]> => {
+      const r = await x.fleet.dryRun('market');
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      return r.body.lines as string[];
+    };
+    const w = world({ market: sizedBot({ rebuy: RA_FROM_TAZ }) });
+    const kit = new FakeKit(w.vt.now, 'devnet');
+    w.kits.set('market', kit);
+    // A TAZ sale whose secret left a minute before the host's time, and whose trade has not ended.
+    const open: LocalTrade = { ...tazSale(kit, 813, T0 - 60_000), status: 'pha_locked', updatedAt: T0 - 60_000 };
+    delete open.endedAt;
+    kit.trades = [open];
+    // Until 10 minutes after its secret: T0 + 9 minutes (review R3-4).
+    const ON_ITS_WAY = '[market] Rebuy: the mUSDC of trade #813, a TAZ sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-09-21T14:22:20Z at the latest), and leaves a listed bid as it is for 3 looks at most, then sizes it on the figures of the moment.';
+    const first = await dry(w);
+    assert.ok(first.includes(ON_ITS_WAY), first.join('\n'));
+    assert.ok(!first.some((l) => l.includes('is still to come')), first.join('\n'));
+    await w.vt.advance(10 * 60_000);
+    const later = await dry(w);
+    assert.ok(!later.some((l) => l.includes('on its way')), later.join('\n'));
+    assert.ok(later.includes(`[market] Rebuy: 30 mUSDC kept from TAZ sales since ${SINCE}, to buy RA (1 sale counted, no buy charged).`), later.join('\n'));
+    // A since after the host's time (and long before this test runs): said, after the sizing words.
+    const SOON = '2026-09-22T00:00:00Z';
+    const v = world({ market: sizedBot({ rebuy: { TAZ: { buy: { RA: 100 }, since: SOON } } }) });
+    v.kits.set('market', new FakeKit(v.vt.now, 'devnet'));
+    const lines = await dry(v);
+    const sizing = lines.findIndex((l) => l.startsWith('[market] Sizes its offers from the balances'));
+    assert.ok(sizing >= 0, lines.join('\n'));
+    assert.equal(lines[sizing + 1], `[market] rebuy.TAZ: its since (${SOON}) is still to come: no TAZ sale counts before it.`);
+  });
+
+  test('an orphan stops cleanly whether its kept config has rebuy or no such key (as a Worker from before rebuy kept it)', async () => {
+    for (const rebuy of [undefined, RA_FROM_TAZ]) {
+      const w = world({ market: sizedBot(rebuy ? { rebuy } : {}) });
+      await w.fleet.start('market');
+      const kit = w.kits.get('market')!;
+      if (rebuy) kit.trades = [tazSale(kit, 812, T0 - 90_000)];
+      await session(w);
+      assert.equal(kit.count('postOffer'), 3);
+      if (!rebuy) {
+        const kept = structuredClone(w.kvMap.get('cfg:market')) as Record<string, unknown>;
+        assert.deepEqual(kept.rebuy, {}, 'this code keeps the key');
+        delete kept.rebuy;
+        w.kvMap.set('cfg:market', kept);
+      }
+      // A deploy without it.
+      const w2 = world({ other: devnetBot() }, { OTHER_PHA_KEY: '{}', OTHER_BASE_KEY: '{}' }, w);
+      assert.equal(botOf(w2).mode, 'stopping');
+      assert.equal(botOf(w2).orphan, true);
+      await session(w2);
+      assert.equal(kit.count('cancelOffer'), 3, 'its offers cancelled');
+      assert.equal(kit.count('postOffer'), 3, 'nothing listed');
+      const after = botOf(w2);
+      assert.equal(after.mode, 'stopped', String(rebuy && 'with rebuy'));
+      assert.match(String(after.note), /Stopped cleanly after it left bots\.json/);
+      assert.equal(after.lastError, undefined);
+      assert.deepEqual(said(w2, /This session could not run|The bot stopped:/), []);
+    }
   });
 });

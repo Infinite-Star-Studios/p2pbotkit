@@ -68,6 +68,10 @@ import {
   TRACK_SOURCES, EXCHANGES, KEYED_SOURCES, FAIL_WORDS, FORCE_GAP_MS, USD_DECIMALS,
   type TrackSettings, type TrackSource, type PriceKeys, type Reference as PriceReference, type NoPrice, type FailKind
 } from './soul-price.js';
+import {
+  parseRebuy, rebuyConfigProblem, rebuySizingWords, rebuyWarnings, rebuyLedger, rebuyCovered, usdcStillOwed, keptWords, keptClause, saleWords, rebuyDryRunLine, ON_ITS_WAY_MS,
+  lockInDoubt, lockNeverLanded, waitingClause, rebuySharedWords, type RebuyRoute, type RebuyBracket, type RebuyKept, type RebuyLedger
+} from './rebuy.js';
 import { phaRpc, balanceOf, type PhaRpc, type PhaBalances } from '../src/pha.js';
 import { baseClient, type BaseClient } from '../src/base.js';
 import { DEFAULT_API, USDC_DECIMALS, INSTANT_NETWORKS, SOUL_RESERVE, PHA_LOCK_KCAL, instantTiming, phaPinned, baseDeployed } from '../src/pins.js';
@@ -129,12 +133,17 @@ export interface BotConfig {
   sizeEveryS: number | null;
   /** What the sizing holds back from the offers, by symbol (a token of the kit, or "USDC" for the buy offers): whole units, decimal text. */
   holdBack: Record<string, string>;
+  /**
+   * By token sold: the part of its sales' USDC kept to buy each token, with sizeFromBalances ("Keeping a sale's USDC for
+   * chosen bids", rebuy.ts); {} when none. A config kept before this key existed has none: readers use `cfg.rebuy ?? {}`.
+   */
+  rebuy: Record<string, RebuyRoute>;
   /** The key files of the price sources that take a key (`track`); absent when the config names none. A host keeps such keys itself. */
   priceKeyFiles?: PriceKeyFiles;
 }
 
 const CONFIG_KEYS = ['network', 'api', 'apiKeyFile', 'keys', 'dataDir', 'phaRpc', 'baseRpc', 'offers', 'bids', 'take',
-  'acceptOnTheirOwn', 'acceptAfterS', 'claimWatchS', 'claimMode', 'usePermit', 'sizeFromBalances', 'sizeEveryS', 'holdBack', 'priceKeyFiles'] as const;
+  'acceptOnTheirOwn', 'acceptAfterS', 'claimWatchS', 'claimMode', 'usePermit', 'sizeFromBalances', 'sizeEveryS', 'holdBack', 'rebuy', 'priceKeyFiles'] as const;
 const OFFER_KEYS = ['symbol', 'total', 'min', 'max', 'price', 'follow', 'track', 'mode'] as const;
 const FOLLOW_KEYS = ['offsetBps', 'limitPrice', 'dailyMax'] as const;
 const TAKE_KEYS = ['symbol', 'amount', 'minPrice', 'maxPrice', 'everyS', 'maxLegs'] as const;
@@ -349,6 +358,11 @@ export function parseBotConfig(raw: unknown): BotConfig {
   }
   const sizeFromBalances = bool('sizeFromBalances', false);
   const holdBack = parseHoldBack(raw.holdBack);
+  // rebuy (rebuy.ts): its own shape first, then what it needs of the rest: the sizing on, and a bid or a buy order for
+  // each token it keeps USDC to buy.
+  const rebuy = parseRebuy(raw.rebuy);
+  const rebuyUnfit = rebuyConfigProblem(rebuy, { sizeFromBalances, offers, take });
+  if (rebuyUnfit !== null) throw configError(rebuyUnfit);
   // Sized from the balance, an offer that sells KCAL or SOUL would sell them down to what one lock needs, and the bot
   // pays the gas of every Phantasma transaction in KCAL and keeps SOUL free as a seller: the config says what it holds back.
   for (const [i, w] of (sizeFromBalances ? offers : []).entries()) {
@@ -375,6 +389,7 @@ export function parseBotConfig(raw: unknown): BotConfig {
     sizeFromBalances,
     sizeEveryS: every ?? null,
     holdBack,
+    rebuy,
     ...(priceKeyFiles ? { priceKeyFiles } : {})
   };
 }
@@ -469,21 +484,31 @@ export function kitOptions(cfg: BotConfig, o: { cwd: string; mainnet?: boolean; 
   };
 }
 
+/** One of the runner's accept guards: false holds the take (the kit asks again a few seconds later); it never declines one. */
+export type AcceptGuard = (t: Trade, offer: LocalOffer) => boolean | Promise<boolean>;
+
 /**
  * The Policy given to run(): the config's acceptAfterS and claimWatchS (the
  * kit's defaults when null), and the kit's own accept rule (accept when the
  * checks pass), except while the bot stops: a take then gets no answer and
- * the board cancels it after its accept time. `tracked` (the runner's accept
- * guard, when an entry tracks a price) also has its say on every take whose
- * checks pass: false holds the take, and the kit asks again a few seconds
- * later.
+ * the board cancels it after its accept time. The runner's accept guards
+ * also have their say on every take whose checks pass, `tracked` (when an
+ * entry tracks a price) first, then `rebuy` (when rebuy keeps a sale's
+ * USDC): each must pass, and a false from either holds the take, and the kit
+ * asks again a few seconds later. Without a guard the rule is the kit's own,
+ * as it was.
  */
-export function botPolicy(cfg: Pick<HostedBotConfig, 'acceptAfterS' | 'claimWatchS'>, stopping: () => boolean = () => false, tracked?: (t: Trade, offer: LocalOffer) => boolean | Promise<boolean>): Policy {
+export function botPolicy(cfg: Pick<HostedBotConfig, 'acceptAfterS' | 'claimWatchS'>, stopping: () => boolean = () => false, tracked?: AcceptGuard, rebuy?: AcceptGuard): Policy {
+  const guards = [tracked, rebuy].filter((g): g is AcceptGuard => g !== undefined);
   return {
     ...(cfg.acceptAfterS !== null ? { acceptAfterS: cfg.acceptAfterS } : {}),
     ...(cfg.claimWatchS !== null ? { claimWatchS: cfg.claimWatchS } : {}),
-    accept: tracked
-      ? async (t, ctx) => !stopping() && ctx.checks.ok && (await tracked(t, ctx.offer)) === true && !stopping()
+    accept: guards.length > 0
+      ? async (t, ctx) => {
+        if (stopping() || !ctx.checks.ok) return false;
+        for (const g of guards) if ((await g(t, ctx.offer)) !== true) return false;
+        return !stopping();
+      }
       : (_t, ctx) => !stopping() && ctx.checks.ok
   };
 }
@@ -525,7 +550,8 @@ export function readOnlyTransports(network: Network, given: KitInternals | undef
 /** What the runner uses of a Kit (createKit's Kit has all of it; tests pass a fake). */
 export type BotKit = Pick<Kit, 'network' | 'address' | 'preflight' | 'postOffer' | 'cancelOffer' | 'repriceOffer' | 'buyUpTo' | 'sellDownTo' | 'run' | 'close'> & {
   readonly board: Pick<Kit['board'], 'offers' | 'recent' | 'reference' | 'heartbeat' | 'api'>;
-  readonly store: Pick<Kit['store'], 'listOffers' | 'listTrades' | 'listPending'>;
+  /** With rebuy, the trades' journals too, when the store has them (a test's fake may not): rebuyUnlocked. */
+  readonly store: Pick<Kit['store'], 'listOffers' | 'listTrades' | 'listPending'> & Partial<Pick<Kit['store'], 'getJournal'>>;
   readonly pha: Pick<Kit['pha'], 'balances'>;
   readonly base: Pick<Kit['base'], 'readFunds'>;
 };
@@ -575,6 +601,22 @@ const SYNC_EVERY_MS = 60_000;
 const NOTE_EVERY_MS = 60_000;
 /** With sizeFromBalances: an offer the bot holds too little for, and a look that could not finish, are taken up again this often, not at every sync (each look reads the chains). */
 const SHORT_AGAIN_MS = 300_000;
+/**
+ * With rebuy: a sale whose trade ended up to this long before a run started is still news to that run (it says the
+ * sale and looks at the bids its USDC is kept for). On a host, a session can start right after a sale ended.
+ */
+const SALE_LOOKBACK_MS = 3 * SYNC_EVERY_MS;
+/** With rebuy: the accept guard waits this long at most for the bot's USDC balance; a read that takes longer holds the take. */
+const REBUY_READ_MS = 3_000;
+/**
+ * With rebuy: a bid listed this soon after a listing of its token was closed with some of it left takes that listing's
+ * place (planSizes): it holds what that listing held of the USDC kept for its token, and the rest of that listing's
+ * USDC from the shared USDC; only what it lists more draws on what is kept first. One sync: a look that lists a bid
+ * again, or lists an entry afresh after the price step pulled its listing, the board closed it, or the sync cancelled
+ * it as an offer the config no longer lists (an entry the owner edited). The next sync comes a full SYNC_EVERY_MS
+ * after a sync ends, so a look that gave that shared USDC to another bid is never in between.
+ */
+const RELISTED_WITHIN_MS = SYNC_EVERY_MS;
 /**
  * A listing whose answer from the board was lost is not sent again for this long: run() first settles whether it was
  * made. The same for a listing or a take the store still holds as sent and unanswered (the session that sent it was
@@ -909,6 +951,12 @@ export interface SizedListing {
   left: bigint | null;
   /** 'take': a take on it waits for its answer, and a cancel would cancel that take. 'paused': the board has paused it (a following offer it cannot price now). */
   hold: 'take' | 'paused' | null;
+  /**
+   * When it was listed (its kept offer's createdAt, ms). With rebuy, a
+   * listing that stays as it is holds the USDC that was there when it was
+   * listed: none of a sale counted after that. Absent: before every sale.
+   */
+  at?: number;
 }
 
 /**
@@ -956,6 +1004,19 @@ export interface SizeInput {
   holdBack: Readonly<Record<string, string>>;
   /** The network's name for its USDC, for the reasons. */
   usdcSymbol: string;
+  /**
+   * rebuy's brackets (rebuyLedger), in their order: the USDC each keeps for
+   * the bids of the token it buys. Absent or empty: every bid shares the
+   * USDC in the config's order, exactly as without rebuy.
+   */
+  brackets?: readonly RebuyBracket[];
+  /**
+   * With rebuy: when the look is made (ms). A listing of a bid that `kept`
+   * shows closed within RELISTED_WITHIN_MS before it, and that no listing
+   * has taken the place of, is taken over by its entry's listing if this
+   * look lists one. Absent: none is (a listing this look closes still is).
+   */
+  now?: number;
 }
 
 export interface SizePlan {
@@ -963,6 +1024,13 @@ export interface SizePlan {
   steps: SizeStep[];
   /** Every balance and every listing a look needed was known (a listing that waits for a take is a step of its own). */
   complete: boolean;
+  /**
+   * Only when `brackets` has a bracket: per bracket, in their order, what
+   * it keeps and how much of that the USDC covers now (covered null: the
+   * parts were not made, as the USDC was not read, a bid could not lock now
+   * for want of KCAL or ETH, or no entry is a bid).
+   */
+  rebuy?: RebuyKept[];
 }
 
 /**
@@ -979,6 +1047,20 @@ export interface SizePlan {
  * some ETH for its lock's gas. Each without what the bot's own trades that
  * are not locked yet still take, and without one order of each recurring
  * order that spends the same balance. `holdBack` holds more back.
+ *
+ * With rebuy (`brackets`), what each bracket keeps, as far as the USDC covers
+ * it, is for the bids of the token it buys: they draw on it and on the
+ * shared rest, and every other bid on the shared rest alone. A listing that
+ * stays as it is holds the USDC that was there when it was listed (`at`),
+ * less what was spent of it since; the listings of one token share that by
+ * their times, the oldest first. A bid listed again, or listed right after
+ * a listing of its token was closed (RELISTED_WITHIN_MS, `now`), takes that
+ * listing's place: as much of its USDC as that listing had left holds what
+ * that listing held, and only the rest draws on the parts kept for its
+ * token first. One order of a buy order is held back only as far as the
+ * parts kept for its token and the shared rest cover it: it never spends
+ * what is kept to buy other tokens. holdBack.USDC comes off what that
+ * leaves. Nothing is ever listed beyond what the bot could fill.
  */
 export function planSizes(x: SizeInput): SizePlan {
   const net = P2P_CONFIG[x.network];
@@ -998,14 +1080,7 @@ export function planSizes(x: SizeInput): SizePlan {
   };
   // As checks.waitingUsdc, counting a take still waiting for the bot's own answer too, and a trade whose USDC lock was
   // sent but is not reported yet: its USDC may still be in the balance (then counted twice for a moment, never not at all).
-  const owedUsdc = (): bigint => {
-    let sum = 0n;
-    for (const r of x.trades) {
-      if (r.role !== 'B' || r.myBase !== myBase || r.endedAt) continue;
-      if (r.status === undefined || r.status === 'requested' || r.status === 'accepted' || r.status === 'pha_locked') sum += BigInt(r.usdc);
-    }
-    return sum;
-  };
+  const owedUsdc = (): bigint => usdcStillOwed(x.trades, myBase);
   /** What a group of offers can still draw on: `hard` is all the bot could fill, `soft` that without `holdBack`; `have` is the balance itself. */
   interface Pool { hard: bigint; soft: bigint; have: bigint; short: string | null }
   const none = (short: string): Pool => ({ hard: 0n, soft: 0n, have: 0n, short });
@@ -1015,6 +1090,327 @@ export function planSizes(x: SizeInput): SizePlan {
     if (v === undefined || /^0+(\.0+)?$/.test(v)) return 0n;
     return key === HOLD_USDC ? usdcToRaw(v) : tokenToRaw(key, v);
   };
+
+  // rebuy: with brackets, the USDC the bids draw on is laid out in parts once, when the bids' pool is made: one part
+  // per bracket (what the USDC covers of what it keeps, in their order) and the shared rest. A bid draws on the shared
+  // USDC and on the parts kept for its token; every other bid only on the shared USDC. The pool stays the limit of
+  // every bid: the parts only lower what a bid may use. The pool itself holds back one order of a buy order only as
+  // far as that order may spend (carve), so it can be more than without rebuy. Without brackets none of this runs.
+  type Part = { hard: bigint; soft: bigint };
+  const brackets = x.brackets && x.brackets.length > 0 ? x.brackets : null;
+  /** The USDC no bracket keeps. null: no parts (no brackets, or no look at the USDC now). */
+  let shared = null as Part | null;
+  /** By bracket (its place in `brackets`): its part of the USDC now. */
+  const parts: Part[] = [];
+  /** By bracket: what the USDC covered of what it keeps when the parts were made. */
+  const covered: bigint[] = [];
+  /**
+   * By entry (a bid with a listing), per bracket of its token in their order: the most its listing, kept as it is,
+   * draws on what that bracket kept before it was listed (made with the parts: oldShares).
+   */
+  const oldShare = new Map<number, bigint[]>();
+  /**
+   * What listings of one bid entry closed right before held, for its next listing (RELISTED_WITHIN_MS): `u`, the USDC
+   * of what they had left; `h`, of that, what they held of each bracket of its token, in their order. Until `until`
+   * (the last close and RELISTED_WITHIN_MS).
+   */
+  type Carry = { h: bigint[]; u: bigint; until: number };
+  /** By entry (placeOf): what its listings closed right before this look held, that no listing has taken the place of (oldShares, then this look's own steps). */
+  const carry = new Map<string, Carry>();
+  /** The brackets that keep USDC to buy `symbol`, in their order (their places in `brackets`). */
+  const feedsOf = (symbol: string): number[] => (brackets ?? []).flatMap((b, j) => (b.buys === symbol ? [j] : []));
+  /** The bid entries (their places in `offers`). */
+  const bidEntries = x.offers.flatMap((w, i) => (w.side === 'buy' ? [i] : []));
+  /** Whether a listing of bid entry `a` could leave the same record as one of `b`: one token, mode and smallest trade, and one fixed price, the same follow settings, or a price that tracks. */
+  const twins = (a: BotOffer, b: BotOffer): boolean => {
+    if (a.symbol !== b.symbol || (a.mode ?? 'standard') !== (b.mode ?? 'standard') || tokenToRaw(a.symbol, a.min) !== tokenToRaw(b.symbol, b.min)) return false;
+    if (a.follow || b.follow) return !!a.follow && !!b.follow && a.follow.offsetBps === b.follow.offsetBps && usdcToRaw(a.follow.limitPrice) === usdcToRaw(b.follow.limitPrice);
+    return !!a.track || !!b.track || usdcToRaw(a.price!) === usdcToRaw(b.price!);
+  };
+  /**
+   * The entry a listing of bid entry `i` belongs to, for what its listings closed right before held: the entry itself,
+   * unless another bid of its token is its twin (twins: their records cannot be told apart). null: nothing is carried
+   * for it.
+   */
+  const placeOf = (i: number): string | null => (bidEntries.some((j) => j !== i && twins(x.offers[i]!, x.offers[j]!)) ? null : `#${i}`);
+  /** Whether a record of a bid of the bot's has the terms of bid entry `w` that no size changes: its token, mode, smallest trade and price (or follow settings). */
+  const recordFits = (k: LocalOffer, w: BotOffer): boolean => {
+    if (k.symbol !== w.symbol || k.mode !== (w.mode ?? 'standard') || k.tazMin !== tokenToRaw(w.symbol, w.min).toString()) return false;
+    if (w.follow) return !!k.follow && k.follow.offsetBps === w.follow.offsetBps && k.follow.limitPrice === usdcToRaw(w.follow.limitPrice).toString();
+    return !k.follow && (!!w.track || k.price === usdcToRaw(w.price!).toString());
+  };
+  /** The bid entry a record of a bid of the bot's belongs to: the only bid of its token, or the only one whose terms it has (recordFits). null: none, or one with a twin. */
+  const entryOf = (k: LocalOffer): number | null => {
+    const of = bidEntries.filter((j) => x.offers[j]!.symbol === k.symbol);
+    const fit = of.length === 1 ? of : of.filter((j) => recordFits(k, x.offers[j]!));
+    return fit.length === 1 && placeOf(fit[0]!) !== null ? fit[0]! : null;
+  };
+  /** What the takes on the bot's listing `id` took of it, as the board counts them: a take is given back only when it was never accepted. */
+  const takenOf = (id: number): bigint => x.trades.reduce((sum, r) => {
+    const givenBack = r.status === 'cancelled' || (r.endedAt !== undefined && (r.status === undefined || r.status === 'requested'));
+    return r.maker && r.offerId === id && r.network === x.network && !givenBack ? sum + BigInt(r.taz) : sum;
+  }, 0n);
+  /** Takes up to `a` from a part (its soft goes down with it); returns what the part could not give. */
+  const take = (p: Part, a: bigint): bigint => {
+    const t = a < p.hard ? a : p.hard;
+    p.hard -= t;
+    p.soft = pos(p.soft - t);
+    return a - t;
+  };
+  /** A new listing of `symbol`, or a buy order's reserve: the parts kept for its token first, in their order, then the shared USDC. Returns what it took. */
+  const drawNew = (symbol: string, a: bigint): bigint => {
+    let rest = a;
+    for (const j of feedsOf(symbol)) rest = take(parts[j]!, rest);
+    return a - take(shared!, rest);
+  };
+  /**
+   * Once the parts are made: the share of each bid's listing in what its brackets kept before it was listed, less
+   * what was spent of it since. Worked out per token from its brackets' sales and buys and the bot's bids of the token
+   * (the listings now, and its other bids, open or closed, from `kept`), in time order: a bid listed holds what its
+   * brackets kept that no bid held then, as far as its USDC goes (in their order); a sale adds to what no bid holds; a
+   * buy on one of these bids takes from what that bid holds first, any other buy from what no bid holds first, and
+   * then each from the bids that hold some, the newest first; a bid closed gives back what it held. So the listings
+   * of one token share what was kept by their times, the oldest first, whatever the order of the entries and
+   * whichever of them a look leaves as they are. A listing's share is never more than what it holds now.
+   *
+   * A bid listed within RELISTED_WITHIN_MS after bids of its token were closed with some of them left takes their
+   * place: as much of its USDC as they had left takes what they held of the brackets back first (what no bid holds),
+   * and holds the rest of that as shared USDC; only the rest of its USDC takes what no bid holds first. What no bid
+   * has taken the place of then, and is still within that time at `now`, is `carry`, for the bids this look lists.
+   */
+  const oldShares = (): void => {
+    /** The listings of the bids now (listing id to entry). */
+    const current = new Map<number, number>();
+    x.listed.forEach((l, i) => {
+      if (l && x.offers[i]!.side === 'buy') current.set(l.id, i);
+    });
+    const min = (a: bigint, b: bigint): bigint => (a < b ? a : b);
+    for (const symbol of new Set(x.offers.filter((w) => w.side === 'buy').map((w) => w.symbol))) {
+      const feeds = feedsOf(symbol);
+      if (feeds.length === 0) continue;
+      // kind 0: a sale (usdc > 0) or a buy (usdc < 0) of bracket feeds[f]; 1: a bid closed (usdc: what it had left);
+      // 2: a bid listed. At one time: the sales and buys first (by trade id, as the ledger counts them), then the bids
+      // closed, then the bids listed (by offer id: the order the board numbered them in).
+      // `place`: the entry a bid closed or listed belongs to (placeOf).
+      type Ev = { at: number; kind: 0 | 1 | 2; n: number; f?: number; usdc?: bigint; offerId?: number; maker?: boolean; id?: number; place?: string | null };
+      const evs: Ev[] = [];
+      feeds.forEach((j, f) => {
+        const b = brackets![j]!;
+        for (const c of b.credits) evs.push({ at: c.at, kind: 0, n: c.id, f, usdc: c.usdc });
+        for (const d of b.debits ?? []) evs.push({ at: d.at, kind: 0, n: d.id, f, usdc: -d.usdc, offerId: d.offerId, maker: d.maker });
+      });
+      for (const [id, i] of current) {
+        const w = x.offers[i]!;
+        if (w.symbol === symbol) evs.push({ at: x.listed[i]!.at ?? 0, kind: 2, n: id, id, usdc: takesOf(w, x.listed[i]!.total), place: placeOf(i) });
+      }
+      for (const k of x.kept) {
+        if (k.side !== 'buy' || k.symbol !== symbol || k.network !== x.network || current.has(k.id)) continue;
+        const j = entryOf(k);
+        const place = j === null ? null : placeOf(j);
+        // At its entry's price (takesOf), as a listing now and its close are: a bid that tracks a price or follows the
+        // reference price draws at its limit, whatever price its record keeps. Without an entry, at the record's price.
+        const listedAt = j === null ? usdcFor(BigInt(k.tazTotal), BigInt(k.price), symbol) : takesOf(x.offers[j]!, BigInt(k.tazTotal));
+        evs.push({ at: k.createdAt, kind: 2, n: k.id, id: k.id, usdc: listedAt, place });
+        if (k.closedAt != null) evs.push({ at: k.closedAt, kind: 1, n: k.id, id: k.id, usdc: j === null ? 0n : takesOf(x.offers[j]!, pos(BigInt(k.tazTotal) - takenOf(k.id))), place });
+      }
+      evs.sort((a, b) => a.at - b.at || a.kind - b.kind || a.n - b.n);
+      /** Per bracket of the token: what it keeps that no bid holds. */
+      const free = feeds.map(() => 0n);
+      /** Per bid (offer id), in the order they were listed: what it holds of each bracket. */
+      const held = new Map<number, bigint[]>();
+      const fromHolders = (f: number, a: bigint): void => {
+        for (const h of [...held.values()].reverse()) {
+          const t = min(a, h[f]!);
+          h[f] = h[f]! - t;
+          a -= t;
+        }
+      };
+      /** By entry: what its listings closed right before held, for its next listing (until `until`). */
+      const closedFor = new Map<string, Carry>();
+      const closedOf = (e: Ev): Carry | undefined => {
+        const c = e.place != null ? closedFor.get(e.place) : undefined;
+        return c && e.at <= c.until ? c : undefined;
+      };
+      for (const e of evs) {
+        if (e.kind === 1) {
+          const h = held.get(e.id!);
+          h?.forEach((v, f) => { free[f] = free[f]! + v; });
+          held.delete(e.id!);
+          if (e.place != null && e.usdc! > 0n) {
+            const c: Carry = closedOf(e) ?? { h: feeds.map(() => 0n), u: 0n, until: 0 };
+            let rest = e.usdc!;
+            h?.forEach((v, f) => {
+              const t = min(v, rest);
+              c.h[f] = c.h[f]! + t;
+              rest -= t;
+            });
+            c.u += e.usdc!;
+            c.until = e.at + RELISTED_WITHIN_MS;
+            closedFor.set(e.place, c);
+          }
+        } else if (e.kind === 2) {
+          const took = feeds.map(() => 0n);
+          // In the place of its entry's listings closed right before: as much of its USDC as they had left takes back
+          // what they held of the brackets, and holds the rest of it as shared USDC.
+          const closed = closedOf(e);
+          const over = closed ? min(e.usdc!, closed.u) : 0n;
+          if (closed && over > 0n) {
+            let rest = over;
+            feeds.forEach((_, f) => {
+              const ask = min(closed!.h[f]!, rest);
+              closed!.h[f] = closed!.h[f]! - ask;
+              rest -= ask;
+              const t = min(ask, free[f]!);
+              free[f] = free[f]! - t;
+              took[f] = t;
+            });
+            closed.u -= over;
+          }
+          // The rest of its USDC: what its brackets kept that no bid holds, in their order.
+          let rest = e.usdc! - over;
+          feeds.forEach((_, f) => {
+            const t = min(rest, free[f]!);
+            free[f] = free[f]! - t;
+            rest -= t;
+            took[f] = took[f]! + t;
+          });
+          held.set(e.id!, took);
+        } else if (e.usdc! >= 0n) {
+          free[e.f!] = free[e.f!]! + e.usdc!;
+        } else {
+          const f = e.f!;
+          let a = -e.usdc!;
+          const own = e.maker ? held.get(e.offerId!) : undefined;
+          if (own) {
+            const t = min(a, own[f]!);
+            own[f] = own[f]! - t;
+            a -= t;
+          }
+          const t = min(a, free[f]!);
+          free[f] = free[f]! - t;
+          fromHolders(f, a - t);
+        }
+      }
+      // A bracket given without all of its buys keeps less than its sales less its buys: the rest counts as spent
+      // last, from what no bid holds first.
+      feeds.forEach((j, f) => {
+        let over = free[f]! + [...held.values()].reduce((sum, h) => sum + h[f]!, 0n) - pos(brackets![j]!.left);
+        if (over <= 0n) return;
+        const t = min(over, free[f]!);
+        free[f] = free[f]! - t;
+        over -= t;
+        fromHolders(f, over);
+      });
+      for (const [id, i] of current) {
+        const w = x.offers[i]!;
+        if (w.symbol !== symbol) continue;
+        const l = x.listed[i]!;
+        let rest = takesOf(w, l.left ?? l.total);
+        const h = held.get(id)!;
+        oldShare.set(i, feeds.map((_, f) => {
+          const t = min(rest, h[f]!);
+          rest -= t;
+          return t;
+        }));
+      }
+      for (const [place, c] of closedFor) if (c.u > 0n && x.now !== undefined && x.now <= c.until) carry.set(place, c);
+    }
+  };
+  /**
+   * A listing of a bid of `symbol` that holds `share` of the brackets of its token (in their order) and the rest of
+   * its USDC as shared USDC: it draws on that share first, then on the shared USDC, then on the rest of its brackets.
+   */
+  const drawShare = (share: readonly bigint[], symbol: string, a: bigint): void => {
+    const feeds = feedsOf(symbol);
+    feeds.forEach((j, f) => {
+      const s = share[f] ?? 0n;
+      const ask = a < s ? a : s;
+      a -= ask - take(parts[j]!, ask);
+    });
+    a = take(shared!, a);
+    for (const j of feeds) a = take(parts[j]!, a);
+  };
+  /**
+   * A listing of entry `i` (a bid of `symbol`) that stays as it is: it holds the USDC that was there when it was
+   * listed, so it draws on its share of what its brackets kept before then first (oldShares), then on the shared USDC,
+   * then on the rest of its brackets. A listing made before a sale holds none of that sale's USDC.
+   */
+  const drawKept = (i: number, symbol: string, a: bigint): void => drawShare(oldShare.get(i) ?? [], symbol, a);
+  /**
+   * The listing `id` of entry `i` (a bid) that this look closes with `left` of its token left (cancelled to list it
+   * again, or for good): what it held is kept for its entry's next listing in this look, as oldShares counts it at
+   * later looks.
+   */
+  const closeKept = (i: number, w: BotOffer, id: number, left: bigint): void => {
+    const symbol = w.symbol;
+    const feeds = feedsOf(symbol);
+    if (feeds.length === 0) return;
+    const k = x.kept.find((o) => o.id === id && o.network === x.network);
+    const j = k ? entryOf(k) : i;
+    const place = j === null ? null : placeOf(j);
+    const u = j === null ? 0n : takesOf(x.offers[j]!, left);
+    if (place === null || u <= 0n) return;
+    const c = carry.get(place) ?? { h: feeds.map(() => 0n), u: 0n, until: 0 };
+    let rest = u;
+    (oldShare.get(i) ?? []).forEach((v, f) => {
+      const t = v < rest ? v : rest;
+      c.h[f] = c.h[f]! + t;
+      rest -= t;
+    });
+    c.u += u;
+    carry.set(place, c);
+  };
+  /**
+   * A new listing of entry `i`: in the place of its listings closed right before (`carry`), as much of it as they had
+   * left draws as they did (what they held of its brackets first, then the shared USDC, then the rest of its
+   * brackets); the rest of it, as any new listing, on the parts kept for its token first (drawNew).
+   */
+  const drawListed = (i: number, a: bigint): void => {
+    const symbol = x.offers[i]!.symbol;
+    const place = placeOf(i);
+    const c = place === null ? undefined : carry.get(place);
+    const over = c ? (a < c.u ? a : c.u) : 0n;
+    if (c && over > 0n) {
+      let rest = over;
+      const share = c.h.map((v, f) => {
+        const t = v < rest ? v : rest;
+        c.h[f] = v - t;
+        rest -= t;
+        return t;
+      });
+      c.u -= over;
+      drawShare(share, symbol, over);
+    }
+    drawNew(symbol, a - over);
+  };
+  /** What a bid of `symbol` may draw on now: the shared USDC and the parts kept for its token. */
+  const freeOf = (symbol: string): Part => feedsOf(symbol).reduce((f, j) => ({ hard: f.hard + parts[j]!.hard, soft: f.soft + parts[j]!.soft }), { ...shared! });
+  /**
+   * The parts, from the USDC the bids could fill before the buy orders' reserve (`hard0`) and the USDC held back
+   * (`held`): each bracket's part is what it keeps, as far as the USDC covers it, in their order (rebuyCovered), and
+   * the shared USDC is the rest. Then one order of each buy order is held back, from the parts kept for its token
+   * first, then from the shared USDC: no more than those cover, as an order never spends what is kept to buy other
+   * tokens (runTake). Then holdBack.USDC comes off what is left of the shared USDC first, and then off the brackets,
+   * the last first. Returns what the orders hold back.
+   */
+  const carve = (hard0: bigint, held: bigint): bigint => {
+    for (const c of rebuyCovered(brackets!, hard0)) {
+      parts.push({ hard: c, soft: c });
+      covered.push(c);
+    }
+    const rest: Part = { hard: hard0 - covered.reduce((sum, c) => sum + c, 0n), soft: 0n };
+    shared = rest;
+    let orders = 0n;
+    for (const o of x.take) if (o.side === 'buy') orders += drawNew(o.symbol, usdcFor(tokenToRaw(o.symbol, o.amount), usdcToRaw(o.limit), o.symbol));
+    let hold = held;
+    for (const p of [rest, ...[...parts].reverse()]) {
+      const t = hold < p.hard ? hold : p.hard;
+      p.soft = p.hard - t;
+      hold -= t;
+    }
+    return orders;
+  };
+
   const pools = new Map<string, Pool | null>();
   const poolOf = (w: BotOffer): Pool | null => {
     const key = drawsOn(w);
@@ -1040,7 +1436,9 @@ export function planSizes(x: SizeInput): SizePlan {
       } else if (x.base.eth <= 0n) {
         p = none('this bot\'s Base address holds no ETH for the gas of its USDC lock');
       } else {
-        const orders = x.take.filter((o) => o.side === 'buy').reduce((sum, o) => sum + usdcFor(tokenToRaw(o.symbol, o.amount), usdcToRaw(o.limit), o.symbol), 0n);
+        let orders = x.take.filter((o) => o.side === 'buy').reduce((sum, o) => sum + usdcFor(tokenToRaw(o.symbol, o.amount), usdcToRaw(o.limit), o.symbol), 0n);
+        // With rebuy, the parts are made first, and an order is held back only as far as it may spend.
+        if (brackets) orders = carve(pos(x.base.usdc - owedUsdc()), heldBack(HOLD_USDC));
         const hard = pos(x.base.usdc - owedUsdc() - orders);
         p = { hard, soft: pos(hard - heldBack(HOLD_USDC)), have: x.base.usdc, short: null };
       }
@@ -1061,12 +1459,27 @@ export function planSizes(x: SizeInput): SizePlan {
     pool.hard = pos(pool.hard - amount);
     pool.soft = pos(pool.soft - amount);
   };
+  // With rebuy, the bids' pool, and its parts with it, is made before anything draws on it; then the listings' shares
+  // of what was kept before they were listed.
+  if (brackets) {
+    const bid = x.offers.find((w) => w.side === 'buy');
+    if (bid) poolOf(bid);
+    if (shared) oldShares();
+  }
+  /** With rebuy: the bids whose listing drew on the parts before the entries are sized (they do not draw again at their turn). */
+  const prepaid = new Set<number>();
   // A listing that is not looked at now stays as it is, wherever its entry stands in the config: what it can still
-  // take (its total, when the board was not asked) is set aside before anything else is sized.
+  // take (its total, when the board was not asked) is set aside before anything else is sized. With rebuy, a bid's
+  // listing draws on the parts as a listing kept as it is.
   x.offers.forEach((w, i) => {
     const listing = x.listed[i] ?? null;
     const pool = listing && x.look[i] !== true ? poolOf(w) : null;
-    if (listing && pool) useOf(pool, takesOf(w, listing.left ?? listing.total));
+    if (!listing || !pool) return;
+    useOf(pool, takesOf(w, listing.left ?? listing.total));
+    if (w.side === 'buy' && shared) {
+      drawKept(i, w.symbol, takesOf(w, listing.left ?? listing.total));
+      prepaid.add(i);
+    }
   });
 
   // A listing that a look leaves as it is whatever the balances say (the board has paused it, or it has an amount
@@ -1076,6 +1489,21 @@ export function planSizes(x: SizeInput): SizePlan {
     if (j <= i || !l || l.left === null || x.look[j] !== true || drawsOn(v) !== drawsOn(w)) return sum;
     return l.hold === 'paused' || v.follow?.dailyMax !== undefined ? sum + takesOf(v, l.left) : sum;
   }, 0n));
+  // With rebuy, such a bid's listing draws on the parts ahead of every entry, in the config's order; at its own turn
+  // the entry sees what its listing took as free again (`back`).
+  const back = new Map<number, Part>();
+  if (shared) {
+    x.offers.forEach((w, i) => {
+      const l = x.listed[i] ?? null;
+      if (w.side !== 'buy' || !l || l.left === null || x.look[i] !== true || prepaid.has(i)) return;
+      if (!(l.hold === 'paused' || w.follow?.dailyMax !== undefined)) return;
+      const before = freeOf(w.symbol);
+      drawKept(i, w.symbol, takesOf(w, l.left));
+      const after = freeOf(w.symbol);
+      back.set(i, { hard: before.hard - after.hard, soft: before.soft - after.soft });
+      prepaid.add(i);
+    });
+  }
 
   const steps: SizeStep[] = [];
   let complete = true;
@@ -1098,6 +1526,19 @@ export function planSizes(x: SizeInput): SizePlan {
       steps.push(listing ? { do: 'keep' } : { do: 'none', why: `its ${unread} could not be read` });
       return;
     }
+    /** With rebuy, whether this entry is a bid that draws on the parts of the USDC. */
+    const parted = w.side === 'buy' && shared !== null;
+    /**
+     * Uses `amount` of the entry's balance, for a new listing or for one that stays as it is (`how`). With rebuy, a
+     * bid draws on the parts too, as such a listing does (unless its listing drew before the entries were sized); a
+     * new one in the place of listings of its token closed right before as they did (drawListed).
+     */
+    const use = (amount: bigint, how: 'new' | 'kept'): void => {
+      useOf(pool, amount);
+      if (!parted || prepaid.has(i)) return;
+      if (how === 'new') drawListed(i, amount);
+      else drawKept(i, w.symbol, amount);
+    };
     // An entry that tracks a price and cannot be listed at its price now (no price, or the kit's refusal at it):
     // nothing is listed for it. A listing it still has (its cancel failed) keeps what it holds.
     const blocked = x.blocked?.[i] ?? null;
@@ -1105,15 +1546,24 @@ export function planSizes(x: SizeInput): SizePlan {
       if (listing) {
         steps.push({ do: 'keep' });
         // One that is not looked at now was set aside above already.
-        if (looked) useOf(pool, takesOf(w, listing.left ?? listing.total));
+        if (looked) use(takesOf(w, listing.left ?? listing.total), 'kept');
       } else {
         steps.push({ do: 'none', why: blocked });
       }
       return;
     }
-    const use = (amount: bigint): void => useOf(pool, amount);
-    const soft = pos(pool.soft - later[i]!);
-    const hard = pos(pool.hard - later[i]!);
+    let soft = pos(pool.soft - later[i]!);
+    let hard = pos(pool.hard - later[i]!);
+    if (parted) {
+      // With rebuy, a bid may use at most the shared USDC and the parts kept for its token (and what its own listing
+      // took of them ahead of the entries), and never more than the pool gives it.
+      const f = freeOf(w.symbol);
+      const own = back.get(i);
+      const fh = f.hard + (own?.hard ?? 0n);
+      const fs = f.soft + (own?.soft ?? 0n);
+      if (fh < hard) hard = fh;
+      if (fs < soft) soft = fs;
+    }
     const room = price === null ? soft : (soft * 10n ** BigInt(t.decimals)) / price;
     const cap = raw(w.total);
     const most = room < cap ? room : cap;
@@ -1122,12 +1572,13 @@ export function planSizes(x: SizeInput): SizePlan {
     let want = most === cap ? cap : roundedDown(most, t.decimals);
     if (want < min) want = most >= min ? min : 0n;
     // The balance, and what of it is left for this entry when its other offers, its trades, its orders, a lock's
-    // KCAL or SOUL, or holdBack take a part.
+    // KCAL or SOUL, holdBack, or (with rebuy) the USDC kept to buy other tokens take a part.
     const short = (): string => {
       if (pool.short) return pool.short;
       const what = w.side === 'sell' ? t.symbol : x.usdcSymbol;
       const decimals = w.side === 'sell' ? t.decimals : USDC_DECIMALS;
-      const part = soft === pool.have ? '' : `, of which ${amountText(soft, decimals)} ${what} are free for this offer`;
+      const kept = parted ? keptWords((brackets ?? []).map((b, j) => ({ buys: b.buys, amount: b.buys === w.symbol ? 0n : covered[j] ?? 0n })), x.usdcSymbol) : '';
+      const part = soft === pool.have ? '' : `, of which ${amountText(soft, decimals)} ${what} are free for this offer${kept ? ` (rebuy keeps ${kept})` : ''}`;
       return w.side === 'sell'
         ? `this bot's Phantasma address holds ${amountText(pool.have, decimals)} ${what}${part}, less than the smallest trade (${w.min} ${what})`
         : `this bot's Base address holds ${amountText(pool.have, decimals)} ${what}${part}, less than the smallest trade needs (${amountText(takes(min), decimals)} ${what})`;
@@ -1142,7 +1593,7 @@ export function planSizes(x: SizeInput): SizePlan {
     if (!listing) {
       if (sized && !refused) {
         steps.push({ do: 'list', offer: sized });
-        use(takes(want));
+        use(takes(want), 'new');
       } else {
         steps.push({ do: 'none', why: refused ? `the kit would refuse it at ${sized!.total} ${t.symbol} (${refused})` : short() });
       }
@@ -1158,7 +1609,7 @@ export function planSizes(x: SizeInput): SizePlan {
     if (listing.left === null || listing.hold === 'paused') {
       if (listing.left === null) complete = false;
       steps.push({ do: 'keep' });
-      use(takes(listing.left ?? listing.total));
+      use(takes(listing.left ?? listing.total), 'kept');
       return;
     }
     const left = listing.left;
@@ -1170,46 +1621,57 @@ export function planSizes(x: SizeInput): SizePlan {
     if (w.follow?.dailyMax !== undefined) {
       const why = spent || over || apart ? { why: 'it has an amount per day (dailyMax), and a new listing would start its 24 hours again; to list it again, stop the bot and start it, or change the entry\'s min, limitPrice or offsetBps' } : {};
       steps.push({ do: 'keep', ...why });
-      use(takes(left));
+      use(takes(left), 'kept');
       return;
     }
     if (!spent && !over && !apart) {
       steps.push({ do: 'keep' });
-      use(takes(left));
+      use(takes(left), 'kept');
       return;
     }
     if (listing.hold === 'take') {
       steps.push({ do: 'wait', id: listing.id });
-      use(takes(left));
+      use(takes(left), 'kept');
       return;
     }
     if (refused) {
       steps.push({ do: 'keep', why: `listed again at ${sized!.total} ${t.symbol} the kit would refuse it (${refused})` });
-      use(takes(left));
+      use(takes(left), 'kept');
     } else if (sized) {
+      // With rebuy, listed again in its own place: as much of it as was left holds what its listing held.
       steps.push({ do: 'relist', id: listing.id, left, offer: sized });
-      use(takes(want));
+      if (parted) closeKept(i, w, listing.id, left);
+      use(takes(want), 'new');
     } else {
       steps.push({ do: 'unlist', id: listing.id, left, why: short() });
+      if (parted) closeKept(i, w, listing.id, left);
     }
   });
   // What no entry lists though the bot could: said on the first entry of the balance that is at its total, so that a
   // total written for an earlier balance does not look like a sizing that does nothing. Where that total is the most
-  // one offer holds, only another entry can list it.
+  // one offer holds, only another entry can list it. With rebuy, the bids whose tokens have the same parts that cover
+  // something draw on the same USDC (the shared USDC and those parts), and what they leave is counted from that.
+  const groupOf = (w: BotOffer): string => (w.side === 'buy' && shared ? `buy|${feedsOf(w.symbol).filter((j) => (covered[j] ?? 0n) > 0n).join(',')}` : drawsOn(w));
   const told = new Set<string>();
   steps.forEach((step, i) => {
     const w = x.offers[i]!;
     const pool = pools.get(drawsOn(w));
-    if (!capped.has(i) || !pool || told.has(drawsOn(w)) || !(step.do === 'keep' || step.do === 'list' || step.do === 'relist')) return;
+    const group = groupOf(w);
+    if (!capped.has(i) || !pool || told.has(group) || !(step.do === 'keep' || step.do === 'list' || step.do === 'relist')) return;
     const t = tokenOf(w.symbol)!;
     const price = priceOf(w);
-    const spare = roundedDown(price === null ? pool.soft : (pool.soft * 10n ** BigInt(t.decimals)) / price, t.decimals);
+    const parted = w.side === 'buy' && shared !== null;
+    const own = parted ? freeOf(w.symbol).soft : pool.soft;
+    const free = own < pool.soft ? own : pool.soft;
+    const spare = roundedDown(price === null ? free : (free * 10n ** BigInt(t.decimals)) / price, t.decimals);
     if (spare < tokenToRaw(w.symbol, w.min)) return;
-    told.add(drawsOn(w));
+    told.add(group);
     step.more = spare;
     if (tokenToRaw(w.symbol, w.total) === t.offerMax) step.atMost = true;
   });
-  return { steps, complete };
+  // With rebuy: per bracket, what it keeps and what the USDC covers of it now (left out without brackets).
+  const rebuy = brackets?.map((b, j): RebuyKept => ({ key: b.key, buys: b.buys, left: b.left, covered: covered[j] ?? null }));
+  return rebuy ? { steps, complete, rebuy } : { steps, complete };
 }
 
 /** Whether `moduleUrl` is the script node was started with. */
@@ -1308,7 +1770,7 @@ export async function runBot(o: RunBotOptions): Promise<number> {
     const usdc = P2P_CONFIG[cfg.network].base.usdcSymbol;
     const report = await kit.preflight();
     const blocking = printPreflight(report, cfg, say);
-    if (dryRun) return await dryRunRest(kit, cfg, { say, usdc, blocking, refused: guard!.refused, ...(prices ? { prices } : {}) });
+    if (dryRun) return await dryRunRest(kit, cfg, { say, usdc, blocking, refused: guard!.refused, now, ...(prices ? { prices } : {}) });
     if (blocking.length) {
       say(`Not starting: ${blocking.join(', ')} (above) stops the start. Nothing was sent.`);
       return 1;
@@ -1369,9 +1831,10 @@ export function printPreflight(report: PreflightReport, cfg: Pick<HostedBotConfi
  * read) and says each source's price and each such entry's price now. `host`
  * names a host the bot runs on in place of this machine ("the Worker", as the
  * kit's own `host` of createHostedKit): a board that gets no answer is then
- * said of that host (unreachableText).
+ * said of that host (unreachableText). `now` is the clock a start would read
+ * rebuy's figures by (Date.now when not given).
  */
-export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeFromBalances' | 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number }; prices?: PriceReader; host?: string }): Promise<number> {
+export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeFromBalances' | 'sizeEveryS' | 'holdBack' | 'rebuy'>>, x: { say: (l: string) => void; usdc: string; blocking: string[]; refused: () => { boardWrites: number; chainSends: number }; prices?: PriceReader; host?: string; now?: () => number }): Promise<number> {
   const { say, usdc } = x;
   // The board's open offers (null: not read), which the lines of the kept offers below compare with.
   let book: Offer[] | null = null;
@@ -1407,7 +1870,7 @@ export async function dryRunRest(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers
   const prices = tracking ? await pricesDryRun(kit.network, cfg.offers, { say, usdc, reader: x.prices ?? new PriceReader({ now: Date.now }) }) : cfg.offers.map(() => null);
   const blocked = blockedOf(kit.network, cfg.offers, prices);
   if (cfg.sizeFromBalances === true) {
-    await sizedDryRun(kit, cfg, { say, usdc, book, prices, blocked });
+    await sizedDryRun(kit, cfg, { say, usdc, book, prices, blocked, now: x.now ?? Date.now });
   } else {
     const view = pricedView(cfg.offers, prices);
     const { mine } = matchOffers(kept, view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, target: targetsOf(prices), ready: readyOf(blocked) });
@@ -1453,14 +1916,93 @@ function unpricedWords(offers: readonly BotOffer[], prices: ReadonlyArray<Tracke
   return `${head} until each has a price now (the reasons are above).`;
 }
 
-/** The option in words, for a start, a dry run and check-config: what is listed, how often the bot looks, what it holds back. */
-export function sizingWords(cfg: Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'holdBack'>>, usdc = 'USDC'): string {
+/** The option in words, for a start, a dry run and check-config: what is listed, how often the bot looks, what it holds back, what rebuy keeps. */
+export function sizingWords(cfg: Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'holdBack' | 'rebuy'>>, usdc = 'USDC'): string {
   const held = Object.entries(cfg.holdBack ?? {}).filter(([, v]) => !/^0+(\.0+)?$/.test(v)).map(([k, v]) => `${v} ${k === HOLD_USDC ? usdc : k}`);
-  return `Sizes its offers from the balances, looking every ${cfg.sizeEveryS ?? SIZE_EVERY_S} s: each offer lists what the bot holds (a buy offer: what its ${usdc} covers), at most its total${held.length ? `; it holds back ${held.join(', ')}` : ''}`;
+  return `Sizes its offers from the balances, looking every ${cfg.sizeEveryS ?? SIZE_EVERY_S} s: each offer lists what the bot holds (a buy offer: what its ${usdc} covers), at most its total${held.length ? `; it holds back ${held.join(', ')}` : ''}${rebuySizingWords(cfg.rebuy ?? {}, usdc)}`;
 }
 
 /** The words after a sized offer that lists less than its config entry allows. */
 const underTotal = (w: BotOffer, sized: BotOffer, usdc: string): string => (sized === w ? '' : ` (${w.side === 'sell' ? 'what the bot holds' : `what its ${usdc} covers`}; the config allows up to ${w.total} ${w.symbol})`);
+
+/**
+ * With rebuy: what the brackets that keep USDC to buy another token than
+ * `symbol` keep (raw USDC; 0 when none does), and that in words ("30 USDC to
+ * buy SOUL"). Given what the bot can spend (`avail`: its USDC less what its
+ * own buys still take), only what that covers of them, in their order
+ * (rebuyCovered), as a look covers them. A recurring buy order of `symbol`
+ * spends none of it, nor does a take on a bid of `symbol`.
+ */
+function keptForOthers(brackets: readonly RebuyBracket[], symbol: string, usdc: string, avail?: bigint): { kept: bigint; words: string } {
+  const covered = avail === undefined ? brackets.map((b) => b.left) : rebuyCovered(brackets, avail);
+  const others = brackets.flatMap((b, j) => (b.buys !== symbol && covered[j]! > 0n ? [{ buys: b.buys, amount: covered[j]! }] : []));
+  return { kept: others.reduce((sum, o) => sum + o.amount, 0n), words: keptWords(others, usdc) };
+}
+
+/**
+ * A take on one of the bot's bids that waits for the bot's answer (requested,
+ * or no status seen yet). rebuy counts it once it is accepted, as the kit's
+ * own check counts it (checks.waitingUsdc): the accept guard and the
+ * recurring buy orders leave it out of what is kept and of what is owed.
+ */
+const waitsOnBid = (r: LocalTrade): boolean => r.role === 'B' && r.maker && (r.status === undefined || r.status === 'requested');
+
+/**
+ * With rebuy: the ids of the bot's buys whose USDC lock never landed, though
+ * their record keeps its hash (lockInDoubt), from their journals: rebuyLedger
+ * counts them as no lock sent. A store without journals (a test's fake), or a
+ * journal that cannot be read: none (the buy stays charged).
+ */
+async function rebuyUnlocked(kit: Pick<BotKit, 'store'>, trades: readonly LocalTrade[]): Promise<Set<number>> {
+  const out = new Set<number>();
+  if (!kit.store.getJournal) return out;
+  for (const r of trades) {
+    if (!lockInDoubt(r)) continue;
+    try {
+      if (lockNeverLanded(await kit.store.getJournal(r.id))) out.add(r.id);
+    } catch {
+      // Not known: the buy stays charged.
+    }
+  }
+  return out;
+}
+
+/** rebuyLedger over `trades`, with the buys whose USDC lock never landed read from their journals (rebuyUnlocked). */
+async function rebuyLedgerOf(kit: Pick<BotKit, 'store' | 'network' | 'address'>, rebuy: Readonly<Record<string, RebuyRoute>>, trades: readonly LocalTrade[], now?: number): Promise<RebuyLedger> {
+  const unlocked = await rebuyUnlocked(kit, trades);
+  return rebuyLedger({ network: kit.network, rebuy, trades, address: kit.address, ...(now === undefined ? {} : { now }), unlocked });
+}
+
+/**
+ * The least one take of the recurring buy order `t` can buy, in raw units of
+ * its token: the token's own smallest trade, and what the board's smallest
+ * trade in USDC buys at the order's limit (at a lower price it takes more). An
+ * order lowered under it takes nothing (src/flows/taker.ts planFill).
+ */
+function orderLeast(network: Network, t: Pick<TakeOrder, 'symbol' | 'limit'>): bigint {
+  const tok = tokenOf(t.symbol)!;
+  const limit = usdcToRaw(t.limit);
+  const unit = 10n ** BigInt(tok.decimals);
+  const byUsdc = (P2P_CONFIG[network].base.usdcMin * unit + limit - 1n) / limit;
+  return byUsdc > tok.min ? byUsdc : tok.min;
+}
+
+/**
+ * With rebuy: the most one order of the recurring buy order `t` may take
+ * now, in raw units of its token, from the bot's USDC (`usdcNow`) less what
+ * its own buys still take (`owed`) and less what rebuy keeps to buy other
+ * tokens (`kept`: what that USDC covers of it, keptForOthers), at the order's
+ * limit, rounded down to hundredths (0: not even that). null when that
+ * covers the whole order.
+ */
+function rebuyOrderMost(t: Pick<TakeOrder, 'symbol' | 'amount' | 'limit'>, usdcNow: bigint, owed: bigint, kept: bigint): bigint | null {
+  const decimals = tokenOf(t.symbol)!.decimals;
+  const rest = usdcNow - owed - kept;
+  const free = rest > 0n ? rest : 0n;
+  const limit = usdcToRaw(t.limit);
+  if (usdcFor(tokenToRaw(t.symbol, t.amount), limit, t.symbol) <= free) return null;
+  return roundedDown((free * 10n ** BigInt(decimals)) / limit, decimals);
+}
 
 /**
  * The kept open offer of each config entry, and the open offers no entry
@@ -1550,30 +2092,95 @@ function nearestEntry(js: readonly number[], prices: ReadonlyArray<TrackedPrice 
  * A dry run's offers with sizeFromBalances: what a look at the balances would
  * do now. It reads the balances and the board's public list only (a
  * heartbeat is a write, which a dry run never sends), so it knows what is
- * left of an offer only while the board lists it.
+ * left of an offer only while the board lists it. With rebuy it says what
+ * each bracket keeps, the sale whose USDC a start made now would wait for
+ * (and until when), and each recurring buy order that the USDC kept for
+ * other tokens would lower, before the plan's lines; and when two entries
+ * buy the same token, that a buy of it is charged to them in the order of
+ * rebuy (rebuySharedWords).
  */
-async function sizedDryRun(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'holdBack'>>, x: { say: (l: string) => void; usdc: string; book: readonly Offer[] | null; prices: ReadonlyArray<TrackedPrice | null>; blocked: ReadonlyArray<string | null> }): Promise<void> {
+async function sizedDryRun(kit: BotKit, cfg: Pick<HostedBotConfig, 'offers' | 'take' | 'acceptOnTheirOwn'> & Partial<Pick<HostedBotConfig, 'sizeEveryS' | 'holdBack' | 'rebuy'>>, x: { say: (l: string) => void; usdc: string; book: readonly Offer[] | null; prices: ReadonlyArray<TrackedPrice | null>; blocked: ReadonlyArray<string | null>; now: () => number }): Promise<void> {
   const { say, usdc, blocked } = x;
+  // The time of this dry run: a start made now would read the same.
+  const when = x.now();
   say(`${sizingWords(cfg, usdc)}.`);
+  for (const l of rebuyWarnings(cfg, when)) say(l);
   const all = await kit.store.listOffers();
   // As a sync sees the entries: one that tracks a price with its price now.
   const view = pricedView(cfg.offers, x.prices);
   const { mine, others } = matchOffers(all.filter((k) => k.closedAt == null), view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, sized: true, target: targetsOf(x.prices), ready: readyOf(blocked) });
   for (const k of others) say(`Would cancel offer #${k.id}: the config no longer lists it.`);
+  // With rebuy, an offer the config no longer lists, and one the price step would cancel, are closed now in the
+  // records the plan reads, as a start's records would have them after its cancels (syncSized reads them again).
+  const closedNow = new Set<number>(others.map((k) => k.id));
   // The price step first: an offer it would cancel is left to the sizing as one without a listing.
   mine.forEach((k, i) => {
     const w = view[i]!;
-    if (k && w.track && trackedDryStep(kit.network, w, k, x.prices[i] ?? null, x.book, { say, usdc }) === 'gone') mine[i] = null;
+    if (k && w.track && trackedDryStep(kit.network, w, k, x.prices[i] ?? null, x.book, { say, usdc }) === 'gone') {
+      closedNow.add(k.id);
+      mine[i] = null;
+    }
   });
   const trades = await kit.store.listTrades();
+  // With rebuy: what it keeps now, from the bot's own trade records, read at this time as a sync reads it: a start
+  // holds the bids while the USDC of sales that follow each other is on its way, ON_ITS_WAY_MS at most from the first
+  // (waitingFrom), as syncSized does. A recurring buy order that the USDC kept for other tokens would lower needs the
+  // USDC balance too, with or without a bid; it counts as runTake counts, a take on the bot's bids that waits for its
+  // answer once it is accepted.
+  const rebuy = cfg.rebuy ?? {};
+  const ledger = Object.keys(rebuy).length > 0 ? await rebuyLedgerOf(kit, rebuy, trades, when) : null;
+  const settled = trades.filter((r) => !waitsOnBid(r));
+  const forOrders = ledger && cfg.take.some((o) => o.side === 'buy') ? (await rebuyLedgerOf(kit, rebuy, settled)).brackets : [];
+  const lowered = cfg.take.filter((o) => o.side === 'buy' && keptForOthers(forOrders, o.symbol, usdc).kept > 0n);
   const pha = cfg.offers.length ? await kit.pha.balances(kit.address.pha).catch(() => null) : null;
-  const base = cfg.offers.some((w) => w.side === 'buy') ? await kit.base.readFunds(kit.address.base).catch(() => null) : null;
+  let unread = '';
+  const base = cfg.offers.some((w) => w.side === 'buy') || lowered.length > 0
+    ? await kit.base.readFunds(kit.address.base).catch((e: unknown) => { unread = explain(e); return null; })
+    : null;
   const listed = mine.map((k): SizedListing | null => {
     if (!k) return null;
     const shown = x.book?.find((o) => o.id === k.id);
-    return { id: k.id, total: BigInt(k.tazTotal), left: shown ? BigInt(shown.remaining) : null, hold: null };
+    return { id: k.id, total: BigInt(k.tazTotal), left: shown ? BigInt(shown.remaining) : null, hold: null, at: k.createdAt };
   });
-  const plan = planSizes({ network: kit.network, offers: view, blocked, take: cfg.take, listed, look: cfg.offers.map(() => true), pha, base, trades, kept: all, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc });
+  const plan = planSizes({
+    network: kit.network, offers: view, blocked, take: cfg.take, listed, look: cfg.offers.map(() => true), pha, base, trades,
+    kept: ledger ? all.map((k) => (closedNow.has(k.id) ? { ...k, closedAt: when } : k)) : all, address: kit.address,
+    holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc, brackets: ledger?.brackets, ...(ledger ? { now: when } : {})
+  });
+  if (ledger) {
+    // A take on the bot's bids that waits for its answer is charged here, as a look charges it; the orders below count
+    // it once it is accepted: said, so that the two agree.
+    const waiting = new Set(trades.filter(waitsOnBid).map((r) => r.id));
+    ledger.brackets.forEach((b, j) => say(`${rebuyDryRunLine(b, rebuy[b.key]!.since, plan.rebuy?.[j]?.covered ?? null, usdc)}${waitingClause([b], waiting, usdc)}`));
+    for (const l of rebuySharedWords(rebuy, usdc)) say(`Rebuy: ${l}`);
+    // Said once, naming the sale a start's note names, and only while a start made now would hold the bids: until
+    // ON_ITS_WAY_MS after the first of the sales whose USDC is on its way (said to the second, rounded up).
+    const coming = ledger.onItsWay[0];
+    const holdEnds = ledger.waitingFrom !== null ? ledger.waitingFrom + ON_ITS_WAY_MS : null;
+    if (coming && holdEnds !== null && when < holdEnds) {
+      const latest = new Date(Math.ceil(holdEnds / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+      say(`Rebuy: the ${usdc} of trade #${coming.id}, a ${coming.key} sale, is on its way to this bot; a start lists no bid until it has come in (until ${latest} at the latest), and leaves a listed bid as it is for ${MAX_WAITS} looks at most, then sizes it on the figures of the moment.`);
+    }
+    const owed = usdcStillOwed(settled, kit.address.base.toLowerCase());
+    for (const o of lowered) {
+      const head = `Rebuy: the order to buy ${o.amount} ${o.symbol} would take`;
+      if (!base) {
+        say(`${head} nothing now: this bot's ${usdc} balance could not be read (${unread}), and rebuy keeps ${keptForOthers(forOrders, o.symbol, usdc).words}.`);
+        continue;
+      }
+      // What the USDC covers of what is kept for other tokens, as a look covers it. A balance that the bot's own buys
+      // use up covers none of it, and leaves nothing for the order either.
+      const covered = keptForOthers(forOrders, o.symbol, usdc, base.usdc - owed);
+      const words = covered.kept > 0n ? covered.words : keptForOthers(forOrders, o.symbol, usdc).words;
+      const most = rebuyOrderMost(o, base.usdc, owed, covered.kept);
+      if (most === null) continue;
+      say(most === 0n
+        ? `${head} nothing now: rebuy keeps ${words}, and the rest of this bot's ${usdc} buys no ${o.symbol} at ${o.limit} ${usdc}.`
+        : most < orderLeast(kit.network, o)
+          ? `${head} nothing now: rebuy keeps ${words}, and the rest of this bot's ${usdc} buys less than one trade of ${o.symbol} at ${o.limit} ${usdc}.`
+          : `${head} at most ${units(most, tokenOf(o.symbol)!.decimals)} ${o.symbol} now: rebuy keeps ${words}.`);
+    }
+  }
   plan.steps.forEach((step, i) => {
     const w = view[i]!;
     const k = mine[i];
@@ -1935,11 +2542,13 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
    * It may exist on the board, and the bot's records do not show it yet. run() asks the board about it once it is
    * a minute old, keeps what was made (an offer nobody saw listed is then cancelled) and clears it. 0: there is
    * none. One older than SETTLE_MS holds nothing back: an entry the board never answers about, or one kept for the
-   * operator, must not stop the bot's listings for good.
+   * operator, must not stop the bot's listings for good. With `buys`, only a take that may spend the bot's USDC: one
+   * of a sell offer, or one whose offer the entry does not name (a take of a buy offer is a sale).
    */
-  const unsettledUntil = async (kind: 'offer' | 'take'): Promise<number> => {
+  const unsettledUntil = async (kind: 'offer' | 'take', buys = false): Promise<number> => {
     let until = 0;
     for (const p of await kit.store.listPending()) {
+      if (buys && p.seen?.side === 'buy') continue;
       if (p.kind === kind && p.sentAt != null && Math.abs(now() - p.sentAt) < SETTLE_MS) until = Math.max(until, p.sentAt + SETTLE_MS);
     }
     return until;
@@ -2318,6 +2927,155 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
   let shortOf = '';
   let shortUntil = 0;
 
+  // ── Keeping a sale's USDC for chosen bids (rebuy; rebuy.ts) ─────────────────
+  const rebuy = cfg.rebuy ?? {};
+  /** Whether rebuy keeps the USDC of some sales for chosen bids: with sizeFromBalances, and an entry. Without it none of this runs. */
+  const routed = sizing && Object.keys(rebuy).length > 0;
+  /** When this run started: a sale whose trade ended up to SALE_LOOKBACK_MS before it is still news to it. */
+  const startedAt = now();
+  /** The counted sales whose end this run has taken in (by trade id): each is said once per run. */
+  const saleSeen = new Set<number>();
+  /**
+   * The bids that rebuy asks to look at (by entry): those a sale's end asks for (those its USDC is kept for), and those
+   * the guard held a take on for the USDC kept (heldOn); and when each was last looked at for that.
+   */
+  const fedDue = new Set<number>();
+  const fedAt = new Map<number, number>();
+  /** The takes on the bot's bids that the rebuy guard holds (by trade id): the note of each goes once it has ended. */
+  const rebuyHeld = new Set<number>();
+  /** The bids (by offer id) the guard held a take on for the USDC kept since the last sync: that sync adds their entries to fedDue. */
+  const heldOn = new Set<number>();
+  /** The buy orders being placed now (runTake, from its read of the trades until kit.buyUpTo returns): their buys are not all in the records yet. */
+  let placing = 0;
+  /** How many buy orders have started being placed in this run: a guard that reads while one starts holds its take. */
+  let orderStarts = 0;
+  /**
+   * The takes on the bot's bids that the guard has passed (by trade id), and when: the kit is accepting them, and their
+   * records say requested until the board's answer is kept. They count as accepted ones do, for SETTLE_MS at most.
+   */
+  const passed = new Map<number, number>();
+  /** Whether the guard passed take `id` less than SETTLE_MS ago. */
+  const passedNow = (id: number): boolean => {
+    const at = passed.get(id);
+    if (at === undefined) return false;
+    if (Math.abs(now() - at) < SETTLE_MS) return true;
+    passed.delete(id);
+    return false;
+  };
+  /**
+   * The bot's trades as the guard and the recurring buy orders count them: a take on the bot's bids that waits for its
+   * answer counts once it is accepted, or once the guard has passed it (and `except`, the take asked about, never).
+   */
+  const counted = async (except?: number): Promise<LocalTrade[]> => (await kit.store.listTrades()).filter((r) => r.id !== except && (!waitsOnBid(r) || passedNow(r.id)));
+  /** When the bids' wait for the USDC of sales on its way was last said (rebuyLedger's waitingFrom): it is said once per wait. */
+  let payingFrom: number | null = null;
+
+  /** The bot's USDC on Base, read within `ms`; a read that fails or takes longer throws. */
+  const usdcWithin = async (ms: number): Promise<bigint> => {
+    const ctl = new AbortController();
+    try {
+      const late = sleep(ms, ctl.signal).then(() => null);
+      const funds = await Promise.race([kit.base.readFunds(kit.address.base), late]);
+      if (funds === null) throw new Error(`no answer within ${ms / 1000} s`);
+      return funds.usdc;
+    } finally {
+      ctl.abort();
+    }
+  };
+
+  /**
+   * rebuy's accept guard (with an entry): a take on one of the bot's bids
+   * waits while it would spend USDC that rebuy keeps to buy other tokens. It
+   * reads the bot's trades; only when a bracket that buys another token than
+   * the take's keeps something, it reads the bot's USDC on Base too
+   * (REBUY_READ_MS at most). It holds the take when the take's USDC is more
+   * than that balance, less what the bot's other buys still take and less
+   * what the balance covers of those brackets (keptForOthers, as a look
+   * covers them), or when the balance cannot be read. When the bot's own
+   * buys use up the balance (a USDC lock of its own that landed and is not
+   * reported yet counts twice), nothing is left for the take: it is held.
+   * Another take on the bot's bids counts once it is accepted, as the kit's
+   * own check counts it (checks.waitingUsdc), or once this guard has passed
+   * it (passed: the kit is accepting it, SETTLE_MS at most): one that waits
+   * for its answer is in neither what is kept nor what is owed (two takes
+   * waiting at once would otherwise each hold the other). It is called for
+   * one take at a time (rebuyGuardInTurn). While a buy order of the bot's is
+   * being placed (placing), or a take the bot sent a moment ago that may pay
+   * USDC (of a sell offer, or one whose record does not say) got no answer
+   * and may exist (unsettledUntil), their buys are not all in the records
+   * yet: the take is held, without a read. So is one whose read a buy order
+   * started during (orderStarts), or began while one was being placed (busy:
+   * that order may be placed before the read ends): that order is not in
+   * what it read. The takes the bot sent are read before its trades, so a
+   * take that run() settles meanwhile (its trade kept, then its entry
+   * dropped) is in one of the two reads. A take held for the USDC kept has
+   * its bid looked at at the next sync (heldOn): the bid's listing holds
+   * more than the USDC that is not kept. It never declines a take: the kit
+   * asks again a few seconds later, and the board cancels a take nobody
+   * answers after two minutes (that is not a no-show). A take on a bid of a
+   * token that rebuy keeps USDC for may spend that USDC.
+   */
+  const rebuyGuard = async (t: Trade, offer: LocalOffer): Promise<boolean> => {
+    if (offer.side !== 'buy') return true;
+    const key = `rebuy:${t.id}`;
+    const hold = (why: string): boolean => {
+      passed.delete(t.id);
+      rebuyHeld.add(t.id);
+      note(key, `Take #${t.id} on offer #${offer.id} waits: ${why}.`);
+      return false;
+    };
+    // A buy order that starts while this guard reads is not in what it read; nor, maybe, one that is being placed as
+    // it starts reading, even when it is placed before the read ends (its last take is stored after the read began).
+    const starts = orderStarts;
+    const busy = placing > 0;
+    // The takes the bot sent are read before its trades: run() keeps the trade of one it settles before it drops the
+    // take's entry, so such a take is in one of the two reads.
+    const unsettled = await unsettledUntil('take', true);
+    // This take's own record is the USDC asked about, and a take on the bot's bids that waits for its answer is asked
+    // about on its own, before or after: neither takes from what is kept, nor is owed, unless this guard has passed it.
+    const trades = await counted(t.id);
+    const brackets = (await rebuyLedgerOf(kit, rebuy, trades)).brackets;
+    const keeps = keptForOthers(brackets, offer.symbol, usdc);
+    if (keeps.kept > 0n) {
+      const ordering = `a buy order of this bot's is being placed, and rebuy keeps ${keeps.words}`;
+      if (busy || placing > 0) return hold(ordering);
+      if (now() < unsettled) return hold(`a take this bot sent a moment ago got no answer here and may exist on the board, and rebuy keeps ${keeps.words}`);
+      let usdcNow: bigint;
+      try {
+        usdcNow = await usdcWithin(REBUY_READ_MS);
+      } catch (e) {
+        return hold(`this bot's ${usdc} balance could not be read (${explain(e)}), and rebuy keeps ${keeps.words}`);
+      }
+      if (placing > 0 || orderStarts !== starts) return hold(ordering);
+      const owed = usdcStillOwed(trades, kit.address.base.toLowerCase());
+      // What the USDC covers of what is kept for other tokens, as a look covers it. A balance that the bot's own buys use
+      // up (a lock of its own that landed and is not reported yet counts twice) covers none of it, and leaves nothing
+      // for this take either: it is held.
+      const covered = keptForOthers(brackets, offer.symbol, usdc, usdcNow - owed);
+      if (BigInt(t.usdc) > usdcNow - owed - covered.kept) {
+        heldOn.add(offer.id);
+        const words = covered.kept > 0n ? covered.words : keeps.words;
+        return hold(`rebuy keeps ${words.replace(` ${usdc} to buy `, () => ` ${usdc} of this bot's ${usdc} to buy `)}`);
+      }
+    }
+    passed.set(t.id, now());
+    rebuyHeld.delete(t.id);
+    notes.delete(key);
+    return true;
+  };
+  /** The last call of rebuyGuard asked for: the next waits for it. */
+  let guarding: Promise<unknown> = Promise.resolve();
+  /**
+   * rebuyGuard, one take at a time. The kit's instant lane asks about its
+   * takes side by side, and beside the takes of the other bids: a take the
+   * guard lets through then counts for the next one it reads (passed).
+   */
+  const rebuyGuardInTurn = (t: Trade, offer: LocalOffer): Promise<boolean> => {
+    const turn = guarding.then(() => rebuyGuard(t, offer));
+    guarding = turn.catch(() => undefined);
+    return turn;
+  };
+
   /**
    * The sync with sizeFromBalances. Every time: an offer no entry lists is
    * cancelled, and an entry without a listing is listed at what the bot
@@ -2343,6 +3101,8 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     const { mine, others } = matchOffers(all.filter((k) => k.closedAt == null), view, { acceptOnTheirOwn: cfg.acceptOnTheirOwn, sized: true, target: targetsOf(prices), ready: readyOf(blocked), prefer: trackedBy });
     mine.forEach((k, i) => { if (k && view[i]!.track) trackedBy.set(k.id, i); });
     // An offer no entry lists goes first: what it promised is then free for the entries.
+    /** Whether such an offer was recorded closed here (an entry the owner edited, say): with rebuy, the records are read again for the plan. */
+    let cancelledHere = false;
     for (const k of others) {
       if (halted()) return;
       // An offer whose pull failed is the price step's: it tries that cancel again, with its own reason.
@@ -2350,6 +3110,7 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       try {
         await kit.cancelOffer(k.id);
         say(`Offer #${k.id} cancelled: the config no longer lists it.`);
+        cancelledHere = true;
       } catch (e) {
         note(`cancel:${k.id}`, `Offer #${k.id}, which the config no longer lists, could not be cancelled yet (${explain(e)}).`);
       }
@@ -2367,6 +3128,44 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     // the balance), never not at all.
     const trades = await kit.store.listTrades();
     const known = new Set(trades.map((t) => t.id));
+    // rebuy: what it keeps now, from the trades. A sale whose trade has ended since the last sync is said, once per run,
+    // and asks to look at the bids its USDC is kept for. One that ended before this run started was taken in by an
+    // earlier look, unless it ended just before (a host's session can start right after a sale ended).
+    const ledger = routed ? await rebuyLedgerOf(kit, rebuy, trades, now()) : null;
+    if (ledger) {
+      for (const s of ledger.sales) {
+        if (s.endedAt === null || saleSeen.has(s.id)) continue;
+        saleSeen.add(s.id);
+        if (s.endedAt < startedAt - SALE_LOOKBACK_MS) continue;
+        say(saleWords(s, ledger, usdc));
+        const buys = new Set(ledger.brackets.filter((b) => b.key === s.key).map((b) => b.buys));
+        cfg.offers.forEach((w, i) => { if (w.side === 'buy' && buys.has(w.symbol)) fedDue.add(i); });
+      }
+    }
+    // The takes the rebuy guard held and that have ended since (or were answered): their notes go.
+    for (const id of rebuyHeld) {
+      const r = trades.find((x) => x.id === id);
+      if (r && r.endedAt === undefined && (r.status === undefined || r.status === 'requested')) continue;
+      rebuyHeld.delete(id);
+      notes.delete(`rebuy:${id}`);
+    }
+    // A bid the guard held a take on for the USDC kept: its listing holds more than the USDC that is not kept, so it is
+    // looked at, at most once every sizeAgainMs (fedDue). A take that still waits on it holds that look back, as any.
+    mine.forEach((k, i) => { if (k && heldOn.has(k.id)) fedDue.add(i); });
+    heldOn.clear();
+    /**
+     * rebuy: a counted sale whose USDC is on its way to the bot (its secret has left, its trade has not ended). Its USDC
+     * is kept already but not in the balance yet, so meanwhile no bid is listed, and a listed bid is not sized (it
+     * waits, as for a lock of the bot's own on its way): for ON_ITS_WAY_MS at most from the first of the sales whose
+     * USDC has been on its way without a break (the ledger's waitingFrom, from the records: a new session on a host
+     * finds the same time), so that sales that follow each other hold the bids no longer.
+     */
+    const coming = ledger?.onItsWay[0];
+    const from = ledger?.waitingFrom ?? null;
+    const paying = coming && from !== null && now() < from + ON_ITS_WAY_MS ? coming : null;
+    // The note that bids without a listing wait is said once per wait.
+    if (!paying || from !== payingFrom) notes.delete('size:paying');
+    payingFrom = paying ? from : null;
     const full = sizedAt === null || now() >= sizedAt + sizeEveryMs || now() < sizedAt;
     // What each listing's own trades have taken from it, as the board counts it: a take is given back only when it was
     // never accepted. Under one smallest trade left, the board no longer shows the offer.
@@ -2378,13 +3177,17 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       const k = mine[i];
       if (!k) return false;
       if (full || again.has(i)) return true;
+      // rebuy: a bid that a sale's USDC is kept for, at most once every sizeAgainMs for that.
+      if (fedDue.has(i) && now() >= (fedAt.get(i) ?? 0) + sizeAgainMs) return true;
       return w.follow?.dailyMax === undefined && BigInt(k.tazTotal) - taken[i]! < tokenToRaw(w.symbol, w.min) && usedUp.get(k.id) !== taken[i];
     });
     // An entry that cannot be listed at its price now is left out: it is not short of anything, and nothing is read for
-    // it; it is listed at the first sync after its price allows it.
-    const unlisted = cfg.offers.map((_, i) => !mine[i] && now() >= heldUntil(i) && blocked[i] === null);
+    // it; it is listed at the first sync after its price allows it. So is a bid while a sale's USDC is on its way.
+    const unlisted = cfg.offers.map((w, i) => !mine[i] && now() >= heldUntil(i) && blocked[i] === null && !(paying && w.side === 'buy'));
     const missing = unlisted.map((u, i) => (u ? String(i) : '')).join(',');
-    if (!look.some(Boolean) && (!unlisted.some(Boolean) || (missing === shortOf && now() < shortUntil))) return;
+    // A bid without a listing that a sale's USDC is kept for is tried at once, not after the wait of a short look.
+    const fedNow = unlisted.some((u, i) => u && fedDue.has(i));
+    if (!look.some(Boolean) && !fedNow && (!unlisted.some(Boolean) || (missing === shortOf && now() < shortUntil))) return;
     if (halted()) return;
     // An entry without a listing has its balance read also while it is held back after a lost answer.
     const active = new Set(cfg.offers.filter((_, i) => look[i] || !mine[i]).map(drawsOn));
@@ -2426,6 +3229,10 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     // The board last, right before deciding: what is left of each listing that shares a balance with an entry to
     // decide, and whether a take waits on it.
     const listed: Array<SizedListing | null> = [];
+    /** Why a listing waits: 'take' (a take waits for its answer, or a lock of the bot's own is on its way), or 'claim' (rebuy: a sale's USDC is on its way). */
+    const waitWhy = new Map<number, 'take' | 'claim'>();
+    /** Whether a listing the board has closed was recorded closed here: the records are read again for the plan. */
+    let closedHere = false;
     for (const [i, k] of mine.entries()) {
       if (!k) {
         listed.push(null);
@@ -2442,17 +3249,25 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
           say(`Offer #${k.id} is closed on the board: the bot lists its entry afresh.`);
           mine[i] = null;
           listed.push(null);
+          closedHere = true;
           continue;
         } catch (e) {
           note(`cancel:${k.id}`, `Offer #${k.id}, which the board has closed, could not be recorded as closed yet (${explain(e)}).`);
         }
       }
       const facts = said && said !== 'gone' ? said : null;
-      const waits = facts !== null && (facts.taking || (w.side === 'buy' && lockOnItsWay)) && patient(i);
-      listed.push({ id: k.id, total: BigInt(k.tazTotal), left: facts?.left ?? null, hold: waits ? 'take' : facts?.paused ? 'paused' : null });
+      const waits = facts !== null && (facts.taking || (w.side === 'buy' && (lockOnItsWay || paying !== null))) && patient(i);
+      if (waits) waitWhy.set(i, facts!.taking || (w.side === 'buy' && lockOnItsWay) ? 'take' : 'claim');
+      listed.push({ id: k.id, total: BigInt(k.tazTotal), left: facts?.left ?? null, hold: waits ? 'take' : facts?.paused ? 'paused' : null, at: k.createdAt });
     }
     if (halted()) return;
-    const plan = planSizes({ network: cfg.network, offers: view, blocked, take: cfg.take, listed, look, pha, base, trades, kept: all, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc });
+    // rebuy: a listing recorded closed in this sync (the board closed it, or the config no longer lists it), as the
+    // next look reads it: one whose place its entry's next listing takes.
+    const offersNow = (closedHere || cancelledHere) && ledger ? await kit.store.listOffers() : all;
+    const plan = planSizes({
+      network: cfg.network, offers: view, blocked, take: cfg.take, listed, look, pha, base, trades, kept: offersNow, address: kit.address, holdBack: cfg.holdBack ?? {}, usdcSymbol: usdc,
+      brackets: ledger?.brackets, ...(ledger ? { now: now() } : {})
+    });
     let undecided = !plan.complete;
     /** After a refused cancel, or a listing that failed for more than its own offer's sake: nothing more is cancelled in this look. */
     let noMoreCancels = false;
@@ -2460,6 +3275,8 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     let lostNow = false;
     let onlyShort = true;
     const waits = new Set<number>();
+    /** Of `waits`: the listings that wait for a sale's USDC (rebuy), not for a take's answer. */
+    const forClaim = new Set<number>();
     const did = { listed: 0, again: 0, cancelled: 0, same: 0, failed: 0 };
     const atTotal: string[] = [];
     const atItsTotal = (w: BotOffer, step: SizeStep): void => {
@@ -2475,6 +3292,13 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       const k = mine[i];
       const key = `post:${i}:${describeOffer(w)}`;
       if (halted()) return;
+      // rebuy: while a sale's USDC is on its way, a bid without a listing is not listed (the USDC kept for its token
+      // is counted, and not in the balance yet). One that cannot be listed at its price now keeps its own reason.
+      if (paying && w.side === 'buy' && !k && blocked[i] === null && (step.do === 'list' || step.do === 'none')) {
+        onlyShort = false;
+        if (!notes.has('size:paying')) note('size:paying', `Bids without a listing are not listed now: the ${usdc} of trade #${paying.id}, a ${paying.key} sale that rebuy keeps, is on its way to this bot; they are listed once it has come in, within ${ON_ITS_WAY_MS / 60_000} minutes.`);
+        continue;
+      }
       if (step.do === 'keep') {
         did.same++;
         atItsTotal(w, step);
@@ -2492,7 +3316,12 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       }
       if (step.do === 'wait') {
         waits.add(i);
-        note(`size:wait:${step.id}`, `Offer #${step.id} is not sized now: a take on it waits for its answer (a cancel would cancel that take), or a lock of the bot's own is on its way. The bot looks again at the next sync.`);
+        if (paying && waitWhy.get(i) === 'claim') {
+          forClaim.add(i);
+          note(`size:wait:${step.id}`, `Offer #${step.id} is not sized now: the ${usdc} of trade #${paying.id}, a ${paying.key} sale that rebuy keeps, is on its way to this bot. The bot looks again at the next sync.`);
+        } else {
+          note(`size:wait:${step.id}`, `Offer #${step.id} is not sized now: a take on it waits for its answer (a cancel would cancel that take), or a lock of the bot's own is on its way. The bot looks again at the next sync.`);
+        }
         continue;
       }
       // After a lost answer nothing more is sent in this look. After a refused cancel, or a listing that failed for
@@ -2568,6 +3397,13 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       if (waits.has(i)) waited.set(i, (waited.get(i) ?? 0) + 1);
       else if (look[i]) waited.delete(i);
     }
+    // rebuy: a bid that a sale's USDC is kept for has been looked at, or tried without a listing.
+    for (const i of [...fedDue]) {
+      if (full || look[i] || unlisted[i]) {
+        fedDue.delete(i);
+        fedAt.set(i, now());
+      }
+    }
     // An entry that cannot be listed at its price now is not short of anything: it never holds the next look back.
     const none = plan.steps.map((step, i) => (step.do === 'none' && blocked[i] === null ? String(i) : '')).join(',');
     shortOf = onlyShort && plan.steps.some((step, i) => step.do === 'none' && blocked[i] === null) ? none : '';
@@ -2579,13 +3415,18 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       const open = undecided || waits.size > 0;
       // Something undecided: the next look comes after sizeAgainMs, not after the whole sizeEveryS.
       sizedAt = open ? lookedAt - (sizeEveryMs - sizeAgainMs) : lookedAt;
+      const forTake = waits.size - forClaim.size;
       const parts = [
         did.again ? `${did.again} listed again` : '', did.listed ? `${did.listed} listed` : '', did.cancelled ? `${did.cancelled} cancelled` : '',
-        did.same ? `${did.same} left as listed` : '', waits.size ? `${waits.size} waiting for a take's answer` : '',
+        did.same ? `${did.same} left as listed` : '', forTake ? `${forTake} waiting for a take's answer` : '', forClaim.size ? `${forClaim.size} waiting for a sale's ${usdc}` : '',
         did.failed ? `${did.failed} not listed (the listing failed; the bot tries again at its next syncs)` : ''
       ].filter(Boolean);
       const limited = atTotal.length ? ` Not listed because of the config: ${atTotal.join('; ')}.` : '';
-      const line = `Sized the offers from the balances: ${parts.join(', ') || 'nothing to list now'}.${limited} The next look is in ${(open ? sizeAgainMs : sizeEveryMs) / 1000} s${open ? ' (not every offer could be decided now)' : ''}.`;
+      // rebuy: what it keeps now, and how much of that the bot holds; and what the takes on its bids that wait for its
+      // answer are charged of it, as the guard and the orders count them only once they are accepted.
+      const waiting = new Set(trades.filter((r) => waitsOnBid(r) && !passedNow(r.id)).map((r) => r.id));
+      const kept = ledger ? `${keptClause(plan.rebuy, usdc)}${waitingClause(ledger.brackets, waiting, usdc)}` : '';
+      const line = `Sized the offers from the balances: ${parts.join(', ') || 'nothing to list now'}.${limited}${kept} The next look is in ${(open ? sizeAgainMs : sizeEveryMs) / 1000} s${open ? ' (not every offer could be decided now)' : ''}.`;
       await session?.sized?.save(sizedAt, line);
       say(line);
       return;
@@ -2664,13 +3505,68 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
   const runTake = async (t: TakeOrder, i: number): Promise<void> => {
     const tok = tokenOf(t.symbol)!;
     const key = `take:${i}`;
+    /** rebuy's own note for this order: what it lowered the order to. */
+    const lowered = `take:rebuy:${i}`;
+    // rebuy: the accept guard holds the takes on the bot's bids while this order is being placed.
+    const placed = t.side === 'buy' && routed;
+    if (placed) {
+      placing++;
+      orderStarts++;
+    }
     try {
       const legs = t.maxLegs !== undefined ? { maxLegs: t.maxLegs } : {};
+      let amount = t.amount;
+      /** rebuy: what the order is lowered to, and why (null: it runs as written). */
+      let lowTo: { most: bigint; words: string } | null = null;
+      // rebuy: a buy order spends none of the USDC kept to buy other tokens. The trades first, then the balance, as a
+      // look reads them: a lock that lands in between is counted twice, never not at all. A take on the bot's bids
+      // that waits for its answer counts once it is accepted, or once the accept guard has passed it.
+      if (placed) {
+        const records = await counted();
+        const brackets = (await rebuyLedgerOf(kit, rebuy, records)).brackets;
+        const keeps = keptForOthers(brackets, t.symbol, usdc);
+        let words = keeps.words;
+        let most: bigint | null = null;
+        if (keeps.kept > 0n) {
+          let usdcNow: bigint;
+          try {
+            usdcNow = (await kit.base.readFunds(kit.address.base)).usdc;
+          } catch (e) {
+            notes.delete(lowered);
+            note(key, `The order to buy ${t.amount} ${t.symbol} takes nothing now: this bot's ${usdc} balance could not be read (${explain(e)}), and rebuy keeps ${words}; looking again every ${t.everyS} s.`);
+            return;
+          }
+          // What that USDC covers of what is kept for other tokens, as a look covers it. A balance that the bot's own
+          // buys use up (a lock of its own that landed and is not reported yet counts twice) covers none of it, and
+          // leaves nothing for the order either.
+          const owed = usdcStillOwed(records, kit.address.base.toLowerCase());
+          const covered = keptForOthers(brackets, t.symbol, usdc, usdcNow - owed);
+          if (covered.kept > 0n) words = covered.words;
+          most = rebuyOrderMost(t, usdcNow, owed, covered.kept);
+        }
+        // Under the least one take can buy, the order takes nothing either: no ask sells that little.
+        const tooLittle = most !== null && most > 0n && most < orderLeast(cfg.network, t);
+        if (most === 0n || tooLittle) {
+          notes.delete(lowered);
+          note(key, `The order to buy ${t.amount} ${t.symbol} takes nothing now: rebuy keeps ${words}, and the rest of this bot's ${usdc} buys ${tooLittle ? `less than one trade of ${t.symbol}` : `no ${t.symbol}`} at ${t.limit} ${usdc}; looking again every ${t.everyS} s.`);
+          return;
+        }
+        if (most === null) {
+          notes.delete(lowered);
+        } else {
+          amount = plainAmount(most, tok.decimals);
+          lowTo = { most, words };
+          note(lowered, `The order to buy ${t.amount} ${t.symbol} takes at most ${units(most, tok.decimals)} ${t.symbol} now: rebuy keeps ${words}.`);
+        }
+      }
       const trades = t.side === 'buy'
-        ? await kit.buyUpTo({ symbol: t.symbol, amount: t.amount, maxPrice: t.limit, ...legs })
+        ? await kit.buyUpTo({ symbol: t.symbol, amount, maxPrice: t.limit, ...legs })
         : await kit.sellDownTo({ symbol: t.symbol, amount: t.amount, minPrice: t.limit, ...legs });
       if (trades.length === 0) {
-        note(key, `No ${t.side === 'buy' ? 'asks' : 'bids'} for ${t.symbol} at ${t.side === 'buy' ? 'or under' : 'or over'} ${t.limit} ${usdc} right now; looking again every ${t.everyS} s.`);
+        // A lowered order: an ask that sells the whole order may not sell that little.
+        note(key, lowTo
+          ? `The order to buy ${t.amount} ${t.symbol} took nothing: no ask for ${t.symbol} at or under ${t.limit} ${usdc} sells as little as ${units(lowTo.most, tok.decimals)} ${t.symbol} right now, the most it takes now (rebuy keeps ${lowTo.words}); looking again every ${t.everyS} s.`
+          : `No ${t.side === 'buy' ? 'asks' : 'bids'} for ${t.symbol} at ${t.side === 'buy' ? 'or under' : 'or over'} ${t.limit} ${usdc} right now; looking again every ${t.everyS} s.`);
         return;
       }
       notes.delete(key);
@@ -2678,6 +3574,8 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
       say(`${t.side === 'buy' ? 'Bought' : 'Sold'} ${units(sum, tok.decimals)} ${t.symbol} in ${trades.length} trade(s): ${trades.map((r) => `#${r.id} at ${units(r.price, USDC_DECIMALS)} ${usdc}`).join(', ')}. run() carries them on.`);
     } catch (e) {
       note(key, `The order to ${t.side} ${t.amount} ${t.symbol} took nothing: ${explain(e)}`);
+    } finally {
+      if (placed) placing--;
     }
   };
 
@@ -2704,17 +3602,22 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     // about every offer, a price step reads the price sources, and the trades that are running, with their takes to
     // answer and their locks to send, do not wait behind that. With an entry that tracks a price, the offers no entry
     // lists are cancelled before run() starts (that needs no price), and the accept guard holds the takes on an offer
-    // that tracks a price until it has a price now that fits them.
+    // that tracks a price until it has a price now that fits them. With rebuy, its own guard holds a take on a bid
+    // that would spend the USDC kept to buy other tokens.
     const sync = sizing ? syncSized : syncOffers;
     if (sizing) {
       const at = session?.sized ? await session.sized.load() : null;
       sizedAt = typeof at === 'number' && Number.isFinite(at) ? at : null;
-      if (!session && !stopping) say(`${sizingWords(cfg, usdc)}.`);
+      // A host says the option, and what rebuy cannot add to, in its check-config and dry run, not at each session.
+      if (!session && !stopping) {
+        say(`${sizingWords(cfg, usdc)}.`);
+        for (const l of rebuyWarnings(cfg, now())) say(l);
+      }
     } else if (!tracking) {
       await sync();
     }
     if (tracking && !stopping) await cancelUnlisted();
-    running = kit.run(botPolicy(cfg, () => stopping, tracking ? guard : undefined), runCtl.signal).catch((e) => { failure = e; }).finally(() => {
+    running = kit.run(botPolicy(cfg, () => stopping, tracking ? guard : undefined, routed ? rebuyGuardInTurn : undefined), runCtl.signal).catch((e) => { failure = e; }).finally(() => {
       runCtl.abort();
       wakeUp();
     });
