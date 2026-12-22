@@ -29,11 +29,8 @@ addresses. The last two lines keep running until Ctrl-C, so start
 folder:
 
 ```sh
-curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz
-curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz.sha256
-sha256sum -c saturn-p2p-bot-kit.tgz.sha256
-tar xzf saturn-p2p-bot-kit.tgz
-cd saturn-p2p-bot-kit
+git clone https://github.com/Infinite-Star-Studios/p2pbotkit.git
+cd p2pbotkit
 npm ci --ignore-scripts
 npx tsx examples/new-keys.ts
 npm run faucet -- --pha <seller P2K address> --base <seller 0x address>
@@ -42,17 +39,12 @@ npm run seller
 npm run buyer
 ```
 
-1. **Get the kit.** Download it and its SHA-256 from the Saturn site, check
-   it (on macOS: `shasum -a 256 -c saturn-p2p-bot-kit.tgz.sha256`), unpack
-   it and install its dependencies. Do not run it if the check fails.
+1. **Get the kit.** Clone its repository, the only place it is published,
+   and install its dependencies.
    `npm ci --ignore-scripts` installs exactly the versions pinned in the
    kit's `package-lock.json` and lets no package run its own install script,
    which matters on a machine that holds your keys; `../README.md` ("Get the
-   kit") says what gets installed. The site's file can be older than the
-   kit's repository (`package.json` names its version): its version 0.1.4
-   has the two example bots, but not the market bot of "Mainnet" below,
-   which comes with the kit's repository and with a site file of version
-   0.3.0 or later (`../README.md`, "Get the kit").
+   kit") says what gets installed.
 2. **Make keys.** `new-keys.ts` writes a key pair for each bot into `keys/`
    (`seller-pha.json`, `seller-base.json`, `buyer-pha.json`,
    `buyer-base.json`), each file mode 0600, and prints only the addresses. It
@@ -209,46 +201,41 @@ it.
 
 ## Upgrading the kit
 
-A kit from the kit's repository upgrades another way. A cloned kit (its
-folder holds a `.git` folder) upgrades with `git pull` in its folder, which
-leaves `keys/`, `data/` and `market.mainnet.json` as they are; a kit from the
-repository's ZIP (its folder is `p2pbotkit-main`) with a new ZIP
-(`../README.md`, "Where things are", says how for both). `start.sh` does not
-tell them apart: the site's file has it too from 0.3.0 on. The steps below
-are for the file from the Saturn site (it unpacks into
-`saturn-p2p-bot-kit/`): following them from a kit that is newer than the
-site's file would take it back to the site's version.
-
 Your keys (`keys/`) and each bot's state (its `dataDir`, `data/<bot>` in the
 examples) are the only files that matter. `data/` holds the swap secrets and
-control tokens of unfinished trades. The download never contains `keys/` or
-`data/`, so the new version's folder starts without them: keep them outside
-the kit folder, or copy them across.
+control tokens of unfinished trades. Git never touches either folder.
 
 1. Stop each bot with one Ctrl-C and wait until it exits, so it finishes its
    running trades.
 2. Back up `keys/` and `data/` (`cp -a keys data ../bot-backup/`), with your
    own config files. Never delete them, not even when you remove an old kit
    folder: the keys may still hold funds.
-3. Download the new version and its `.sha256` and check it as in the quick
-   start (`sha256sum -c saturn-p2p-bot-kit.tgz.sha256`). Do not go on if the
-   check fails.
-4. Move the old kit folder aside
-   (`mv saturn-p2p-bot-kit saturn-p2p-bot-kit-old`), then run
-   `tar xzf saturn-p2p-bot-kit.tgz`: the new version unpacks into a fresh
-   `saturn-p2p-bot-kit/` folder.
-5. Bring your keys, state and config across. When your config names key
-   files and a `dataDir` outside the kit folder (absolute paths, below),
-   there is nothing to move. Otherwise copy them from the old folder with
-   their modes:
-   `cp -a saturn-p2p-bot-kit-old/keys saturn-p2p-bot-kit-old/data saturn-p2p-bot-kit/`,
-   and the `KIT_STORE_KEY_FILE` file too if you keep it there. Keep your own
-   config outside `examples/`, whose `*.example.json` files every version
-   replaces: for example `cp examples/seller.devnet.example.json seller.json`,
-   then `npm run seller -- --config seller.json`.
-6. In the new folder, run `npm ci --ignore-scripts`, then `--dry-run`, then
-   start the bot with the same config. It resumes from the same `dataDir`
-   with the same keys.
+3. In the kit's folder, run `git pull --ff-only`, then
+   `npm ci --ignore-scripts`. Your `keys/`, `data/` and `market.mainnet.json`
+   stay as they are. Keep your own config outside `examples/`, whose
+   `*.example.json` files a new version may change: for example
+   `cp examples/seller.devnet.example.json seller.json`, then
+   `npm run seller -- --config seller.json`. For a kit from the repository's
+   ZIP (its folder is `p2pbotkit-main`), `../README.md` ("Where things are")
+   says what to move.
+4. Run the bot once with `--dry-run`, then start it with the same config. It
+   resumes from the same `dataDir` with the same keys.
+
+**From the Saturn site's old file.** Its folder is `saturn-p2p-bot-kit/`, and
+the site no longer publishes it. After steps 1 and 2, clone the repository
+next to that folder and bring your keys and state across with their modes:
+
+```sh
+git clone https://github.com/Infinite-Star-Studios/p2pbotkit.git
+cp -a saturn-p2p-bot-kit/keys saturn-p2p-bot-kit/data p2pbotkit/
+cd p2pbotkit
+npm ci --ignore-scripts
+```
+
+Copy your own config files too, and the `KIT_STORE_KEY_FILE` file if you keep
+it there. When your config names key files and a `dataDir` outside the kit
+folder (absolute paths, below), there is nothing to copy. Then go on with
+step 4.
 
 To keep keys and state outside the kit folder from the start, put absolute
 paths for `keys` and `dataDir` in your own config, and make the keys there

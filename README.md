@@ -336,54 +336,43 @@ terminal) so that they use it. `npm run seller -- <options>` does what
 
 ## Get the kit
 
-This repository holds the kit and `start.sh`. The Saturn site also publishes
-the kit as one file, together with its SHA-256. That file can be an older
-version than this repository: its `package.json` names its version. A site
-file older than 0.3.0 (the site published 0.1.4 before it took up 0.3.0)
-has no `start.sh`, no market bot (`examples/market-bot.ts`,
-`npm run market`) and no `LICENSE` file, and its README has none of the
-notices above. For mainnet and the market bot,
-use this repository, or a site file of version 0.3.0 or later. To fetch and
-check the site's file:
+This repository is the only place the kit is published:
 
 ```
-curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz
-curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz.sha256
-sha256sum -c saturn-p2p-bot-kit.tgz.sha256
-tar xzf saturn-p2p-bot-kit.tgz
+git clone https://github.com/Infinite-Star-Studios/p2pbotkit.git
+cd p2pbotkit
+npm ci --ignore-scripts
 ```
 
-On macOS, check it with `shasum -a 256 -c saturn-p2p-bot-kit.tgz.sha256`.
-Do not run the kit if the check fails.
+Until December 2026 the Saturn site also offered the kit as one file,
+`saturn-p2p-bot-kit.tgz`. That file is gone. Do not run a copy of it from
+anywhere else.
 
-Change into the folder it unpacks and run `npm ci --ignore-scripts`. It
-needs Node 22 or later. `npm ci` installs exactly the versions pinned in the
+The kit needs Node 22 or later. `npm ci` installs exactly the versions pinned in the
 kit's `package-lock.json`, and `--ignore-scripts` stops every package from
 running its own install script, which matters on a machine that holds your
 keys.
 
 The kit pins its two direct dependencies exactly, `viem` 2.57.4 and
 `phantasma-sdk-ts` 0.20.0, and runs its TypeScript with `tsx`. The lockfile
-that ships in the download fixes the version and the integrity hash of every
+fixes the version and the integrity hash of every
 package those pull in as well (about 40 on one machine). Only two have an
 install script, `tsx`'s `esbuild` and `fsevents` (macOS only), and the kit
 runs without either.
 `test/sdk-vectors.test.ts` holds `phantasma-sdk-ts` to the keys, escrow
 transactions and view scripts of 0.4.0, the version before it, byte for
 byte, and to its readings of a node's answers, so an SDK upgrade cannot
-change what the kit signs or reads unseen. Saturn's repository runs the
-kit's type check and tests on every change to the kit.
+change what the kit signs or reads unseen. This repository runs the
+kit's type check and tests on every change (`.github/workflows/kit.yml`).
 `npm ci` refuses to install when the lockfile and `package.json` disagree,
 and it replaces `node_modules/` on every run; it never touches `keys/` or
 `data/`.
 
-To upgrade, download the new version and its `.sha256`, check it with
-`sha256sum -c` as above, unpack it, and run `npm ci --ignore-scripts` in it
-again. The download never contains `keys/` or `data/`: keep them outside the
-unpacked folder (absolute paths in your config), or copy them across from
-the old folder. `examples/README.md` ("Upgrading the kit") has the steps.
-That is for the site's file: a kit from this repository upgrades with
-`git pull` (or a new ZIP) instead, as "Where things are" above says.
+To upgrade, stop the bots, run `git pull` in the kit's folder, and then
+`npm ci --ignore-scripts` again. `git pull` leaves `keys/`, `data/` and
+`market.mainnet.json` as they are. "Where things are" above says what to do
+with a ZIP. `examples/README.md` ("Upgrading the kit") has every step, also
+for a kit from the Saturn site's old file.
 
 ## Quick start on devnet
 
@@ -726,6 +715,51 @@ like any other: it proves the address pair of the offer it filled, so that
 pair's offers can count, and makes the maker's Base address eligible for a
 share of maker rewards. And a lock not sent in time still counts toward the
 no-show pause below.
+
+Which offers score for maker rewards depends on the week. In weeks before
+the one starting Monday 14 December 2026 (2026-W51), and in devnet's weeks,
+offers of RA and TAZ score, and their makers share one pool (method
+version 1). On mainnet from 2026-W51 (method version 3), offers of C, RA,
+TAZ, SOUL and KCAL score, to sell and to buy, and each market pays its own
+makers. Version 2, which added C alone with two pools, was never used
+for a final week. Saturn publishes each week's method, with its version,
+beside its scores. An offer scores only within 5% of its token's reference
+price, and its weight falls from 1 at that price to 0 at 5% from it. An
+offer to sell counts only as far as your liquid balance of its token covers
+it, less what your accepted trades will take; staked SOUL never counts.
+
+From 2026-W51 on mainnet:
+
+- C is measured against exactly 1 USD, its basis unit, and RA and TAZ
+  against their published reference price.
+- SOUL and KCAL are measured against Saturn's own pool price: the USD price
+  Saturn's site shows for each, from Saturn's pools, taken as the median of
+  its last 60 minutes once at least 45 of those minutes have a price, so
+  that pushing a pool for a few minutes does not move it. Not CoinGecko or
+  any other outside source. Their offers do not score while Saturn has no
+  pool price for them or prices them from an outside feed, nor while it
+  holds its pool prices back even though its site still shows them: while
+  the pool that ties its prices to C is held, or while C's own P2P market
+  is more than 5% from 1 USD (an ask under 0.95 USDC, a bid over 1.05 USDC,
+  or a 7-day median outside 0.95 to 1.05). After an API restart, or a
+  pause of more than 15 minutes, they score again once 45 of the last 60
+  minutes have a price (about 45 minutes after a restart).
+- An offer to sell SOUL or KCAL counts only above what a seller must keep
+  free for its lock: 1.1 SOUL for SOUL, and 6 KCAL for KCAL (3 KCAL for the
+  lock's gas and 3 KCAL kept for a refund later).
+- Offers to buy C, SOUL and KCAL count only with the USDC that your offers
+  to buy RA and TAZ leave.
+- The week's pool is split by the fees each market's completed trades paid,
+  and each part goes to that market's makers: C makers share the C trades'
+  part, SOUL makers the SOUL trades' part, and so on. A market's part that
+  no eligible maker earned is not paid: it does not go to the other markets'
+  makers. A market with no trades pays nothing.
+
+> **SOUL and KCAL priced from outside sources:** Saturn's pool price for SOUL
+> can be far from the price exchanges and price sites show, and so can
+> KCAL's. A bot that prices its SOUL or KCAL offers from those sources may
+> list them more than 5% from Saturn's price, and then earns nothing for
+> them. Compare your prices with the price Saturn's site shows.
 
 Where automatic payouts are on, rewards are paid in USDC on Base from a
 rewards wallet the owner funds, once it holds the week's whole total, to the

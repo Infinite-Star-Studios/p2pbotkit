@@ -1894,14 +1894,19 @@ describe('the documents', () => {
     }
     assert.match(kit, /`viem` 2\.57\.4 and\s+`phantasma-sdk-ts` 0\.20\.0/);
     assert.match(kit, /`npm ci` refuses to install when the lockfile and\s+`package\.json` disagree/);
-    // Upgrading: download, check the .sha256, npm ci --ignore-scripts, and keys/ and data/ kept outside or copied across.
+    // Upgrading: git pull, npm ci --ignore-scripts, and keys/ and data/ left alone, or copied across from the site's old file.
     const kitUp = /To upgrade,([\s\S]*?)"Upgrading the kit"/.exec(kit)?.[1] ?? '';
-    for (const w of [/download the new version and its `\.sha256`/, /sha256sum -c/, /npm ci --ignore-scripts/, /keep them outside the\s+unpacked folder/, /copy them across/]) assert.match(kitUp, w);
+    for (const w of [/stop the bots/, /`git pull`/, /npm ci --ignore-scripts/, /leaves `keys\/`, `data\/`/]) assert.match(kitUp, w);
+    // The site's download is gone: neither README fetches it.
+    for (const t of [kit, ex]) assert.doesNotMatch(t, /ops\.saturnx\.cc\/downloads|curl [^\n]*tgz|tar xzf/);
     const exUp = /## Upgrading the kit([\s\S]*?)\n## /.exec(ex)?.[1] ?? '';
-    for (const w of [/Download the new version and its `\.sha256`/, /sha256sum -c saturn-p2p-bot-kit\.tgz\.sha256/, /Do not go on if the\s+check fails/,
-      /cp -a saturn-p2p-bot-kit-old\/keys saturn-p2p-bot-kit-old\/data saturn-p2p-bot-kit\//, /outside the kit folder/, /run `npm ci --ignore-scripts`/, /new-keys\.ts --dir/]) assert.match(exUp, w);
-    assert.ok(exUp.indexOf('sha256sum -c') < exUp.indexOf('tar xzf') && exUp.indexOf('tar xzf') < exUp.indexOf('cp -a saturn-p2p-bot-kit-old') && exUp.indexOf('cp -a saturn-p2p-bot-kit-old') < exUp.indexOf('npm ci --ignore-scripts'),
-      'check, unpack, bring keys and data across, then install');
+    for (const w of [/Back up `keys\/` and `data\/`/, /`git pull --ff-only`/, /`npm ci --ignore-scripts`/, /`--dry-run`/,
+      /cp -a saturn-p2p-bot-kit\/keys saturn-p2p-bot-kit\/data p2pbotkit\//, /outside the kit folder/, /new-keys\.ts --dir/]) assert.match(exUp, w);
+    const order = ['Stop each bot', 'Back up `keys/`', 'git pull --ff-only', '`npm ci --ignore-scripts`', '`--dry-run`'].map((w) => exUp.indexOf(w));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]!)), 'stop, back up, pull, install, dry run');
+    const old = exUp.slice(exUp.indexOf('git clone'));
+    assert.ok(old.indexOf('cp -a saturn-p2p-bot-kit/keys') > 0 && old.indexOf('cp -a saturn-p2p-bot-kit/keys') < old.indexOf('npm ci --ignore-scripts'),
+      "from the site's old file: clone, bring keys and data across, then install");
     const pkg = JSON.parse(await readKitFile('package.json')) as { dependencies: Record<string, string> };
     assert.deepEqual(pkg.dependencies, { 'phantasma-sdk-ts': '0.20.0', viem: '2.57.4' });
     // The quick start says the bots keep running, each in its own terminal, and to fund both.
@@ -2056,13 +2061,10 @@ describe('the quick start of examples/README.md, end to end on the fakes', () =>
     const block = /## Quick start on devnet[\s\S]*?```sh\n([\s\S]*?)```/.exec(readme);
     assert.ok(block, 'the README has its quick start');
     const commands = block[1]!.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-    // Getting the kit (download, check, unpack, install) is the frontend pack test's (B9); every command after it runs here.
+    // Getting the kit (clone, install) needs the network; every command after it runs here.
     const getKit = [
-      'curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz',
-      'curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz.sha256',
-      'sha256sum -c saturn-p2p-bot-kit.tgz.sha256',
-      'tar xzf saturn-p2p-bot-kit.tgz',
-      'cd saturn-p2p-bot-kit',
+      'git clone https://github.com/Infinite-Star-Studios/p2pbotkit.git',
+      'cd p2pbotkit',
       'npm ci --ignore-scripts'
     ];
     assert.deepEqual(commands.slice(0, getKit.length), getKit);
