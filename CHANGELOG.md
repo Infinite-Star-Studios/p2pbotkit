@@ -9,6 +9,13 @@ minor release. To upgrade, follow `examples/README.md`, "Upgrading the kit".
 
 ## Unreleased
 
+This repository is now the only place the kit is published: the Saturn site no
+longer offers `saturn-p2p-bot-kit.tgz`. The READMEs install and upgrade with
+`git`, and say how to move over from that file. The kit's type check and tests
+run here on every change (`.github/workflows/kit.yml`). `README.md` now says
+which offers score for maker rewards from 2026-W51 (it was only in the copy
+the site packed).
+
 A request that gets no answer now says why. No trade, check, retry or
 setting changes.
 
