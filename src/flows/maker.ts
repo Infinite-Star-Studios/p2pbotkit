@@ -298,6 +298,9 @@ export interface OfferInput {
 
 /** A trade waiting on the other side's board move is read again this often without a long-poll. */
 const BOARD_WAIT_MS = 5_000;
+/** The board says that it knows no such trade: asked again this seldom, and let go once the trade is older than any lock. */
+const GONE_WAIT_MS = 10 * 60_000;
+const GONE_AFTER_MS = 24 * 3600_000;
 /** ... and this often while one of the trade long-polls watches it. */
 const POLLED_WAIT_MS = 30_000;
 /** A trade waiting on the chains (a confirmation, the other side's claim) is read again this often. */
@@ -393,6 +396,8 @@ export class Engine {
   readonly #blocked = new Map<number, string>();
   /** When a buyer first saw its USDC claimed (claimWatchS counts from it), ms. */
   readonly #claimSeen = new Map<number, number>();
+  /** Trades of which the board said NOT_FOUND when it was asked last. */
+  readonly #gone = new Set<number>();
   /** One log line per repeated reason. */
   readonly #noted = new Map<string, string>();
   /** When each trade's next step is due, ms. */
@@ -763,7 +768,20 @@ export class Engine {
     this.#log(`[kit] ${this.network}: trade #${rec.id} finished: ${why}`);
     this.#seen.delete(rec.id);
     this.#claimSeen.delete(rec.id);
+    this.#gone.delete(rec.id);
     return this.#result(rec, status, 'none', 'finished', { text: why });
+  }
+
+  /**
+   * This kit locked nothing for the trade, and the board gave no trade. When it
+   * said that it knows none under this number (a trade of an earlier service,
+   * for one), nobody is waiting: it is asked again now and then, and a day
+   * after the trade began the kit lets it go.
+   */
+  async #noTrade(rec: LocalTrade, status: TradeStatus | null): Promise<StepResult> {
+    if (!this.#gone.has(rec.id)) return this.#result(rec, status, 'none', 'waiting', { waitingFor: 'board', text: 'The board could not be read.', retry: true });
+    if (this.#now() >= rec.createdAt + GONE_AFTER_MS) return this.#finish(rec, status, 'the board does not know this trade, and this kit locked nothing for it');
+    return this.#result(rec, status, 'none', 'waiting', { waitingFor: 'board', text: 'The board does not know this trade.', nextAt: this.#now() + GONE_WAIT_MS });
   }
 
   async #keepStatus(rec: LocalTrade, t: Trade | null): Promise<LocalTrade> {
@@ -793,7 +811,10 @@ export class Engine {
     let raw: Trade | null = null;
     try {
       raw = await this.board.trade(id, watched ? WATCH_CALL : STEP_CALL);
+      this.#gone.delete(id);
     } catch (e) {
+      if (e instanceof BoardError && e.code === 'NOT_FOUND') this.#gone.add(id);
+      else this.#gone.delete(id);
       this.#note(`board:${id}`, `[kit] ${this.network}: trade #${id}: the board could not be read (${errorText(e)}); only steps on the chains run`);
     }
     // Check 14 before anything leans on the board's word: a trade that does not fit (its mode included) is never
@@ -843,7 +864,7 @@ export class Engine {
       if (lim) return this.#refused(rec, status, rec.role === 'S' ? 'lockPha' : 'lockBase', lim);
       if (!trade) {
         if (mismatch) return this.#refused(rec, status, 'none', mismatch);
-        return this.#result(rec, status, 'none', 'waiting', { waitingFor: 'board', text: 'The board could not be read.', retry: true });
+        return this.#noTrade(rec, status);
       }
       if (trade.status === 'requested') {
         if (rec.maker) return this.#accept(rec, trade);
@@ -1036,7 +1057,7 @@ export class Engine {
       }
     }
     // Default claimMode 'self': the kit claims the USDC itself and never POSTs /reveal.
-    const r = await checks.selfClaim(this.deps, rec);
+    const r = await checks.selfClaim(this.deps, rec, { baseLockTx: trade?.baseLockTx ?? null });
     if (!r.ok) {
       if (r.problem.code === checks.DONE_ELSEWHERE) return this.#result(rec, status, 'claimBase', 'done', { doneElsewhere: true, text: r.problem.text });
       return this.#refused(rec, status, 'claimBase', r.problem, r.problem.retry ? this.#now() + RETRY_MS : undefined);
@@ -1109,7 +1130,7 @@ export class Engine {
       if (lim) return this.#refused(rec, status, rec.role === 'S' ? 'lockPha' : 'lockBase', lim);
       if (!trade) {
         if (mismatch) return this.#refused(rec, status, 'none', mismatch);
-        return this.#result(rec, status, 'none', 'waiting', { waitingFor: 'board', text: 'The board could not be read.', retry: true });
+        return this.#noTrade(rec, status);
       }
       if (trade.status === 'requested') {
         if (rec.maker) return this.#accept(rec, trade);

@@ -101,7 +101,7 @@ before anything is read or sent.
 |---|---|---|
 | `network` | (required) | `"devnet"` or `"mainnet"` (mainnet also needs `--mainnet` and `KIT_ALLOW_MAINNET=1`, see "Mainnet"). |
 | `api` | `https://apiops.saturnx.cc` | The board. |
-| `apiKeyFile` | `null` | A file holding an API key (mode 0600). Optional on devnet. |
+| `apiKeyFile` | `null` | A file holding an API key (mode 0600). Needed on mainnet, optional on devnet (`../README.md`, "API keys and limits"). |
 | `keys` | (required) | `{"pha": "<file>", "base": "<file>"}`: the two key files, mode 0600. |
 | `dataDir` | (required) | The bot's crash-safe state. One running bot per folder. To encrypt it on disk, see `KIT_STORE_KEY_FILE` in `../README.md` ("Encrypting the store"), and back that key up with `keys/`. |
 | `phaRpc`, `baseRpc` | the kit's pinned RPCs | Your own RPCs; the Phantasma host must be the network's own, and the Base RPC must serve the pinned chain. |
@@ -313,6 +313,10 @@ up:
 
 - the market bot's own key pair in `keys/mainnet/`
   (`npx tsx examples/new-keys.ts --dir keys/mainnet --name market`);
+- where its API key goes, `keys/mainnet/api-key`. You get the key from
+  Saturn's key bot in Telegram, https://t.me/saturncross_bot
+  (`../README.md`, "API keys and limits"), and
+  without it the bot starts nothing new;
 - its config, `market.mainnet.json` in the kit's folder, a copy of
   `market.mainnet.example.json`. It lists no offers, bids or orders, so the
   bot lists and takes nothing until you add yours, with the keys of "The

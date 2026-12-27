@@ -48,6 +48,10 @@ the public P2P board, with real locks, claims and refunds on Phantasma
 devnet and Base Sepolia. Devnet tokens are test tokens with no value, so
 nothing here costs or risks money. `sh start.sh devnet` skips the question.
 
+> **The test network is closed for now.** Since December 2026 the P2P board
+> runs on mainnet only: on devnet the bots stop with "P2P is off on devnet at
+> this board." The devnet steps below work again when it opens again.
+
 > **Test tokens:** the bots need test tokens from the devnet faucet before
 > they can trade. If `sh start.sh` says "The faucet is off on this board",
 > the bots start but list nothing and take nothing until they hold tokens:
@@ -113,7 +117,11 @@ offers listed: sell offers, buy offers, or both.
    fees; on Base the USDC it buys with and a little ETH for gas.
    `sh start.sh mainnet setup` shows its two addresses again at any time,
    also while the bot runs.
-5. **A dry run, then your yes.** Each start typed at a terminal shows a dry
+5. **An API key.** On mainnet every bot needs one for its offers, takes and
+   orders. It is free, and "API keys and limits" below says where you get it
+   and how you save it in `keys/mainnet/api-key`, where the config looks for
+   it.
+6. **A dry run, then your yes.** Each start typed at a terminal shows a dry
    run first (the balances, the open offers, the reference price, and what
    the bot would list and take; it sends nothing), then asks you to type
    `yes`, even with `KIT_ALLOW_MAINNET=1` set. Only then does it start the
@@ -127,7 +135,7 @@ offers listed: sell offers, buy offers, or both.
    the bot's saved state still holds open offers, unfinished trades, or
    requests to the board with no recorded answer: then the start goes on
    (the dry run, then your yes), and the bot finishes them.
-6. **Watch.** Open https://ops.saturnx.cc/p2p, with mainnet picked in the
+7. **Watch.** Open https://ops.saturnx.cc/p2p, with mainnet picked in the
    Network menu at the top of the page.
 
 With no terminal on its input (a service, cron, or `</dev/null`) nothing can
@@ -151,8 +159,8 @@ sends nothing and needs no answer.
   minutes after the test tokens arrive.
 - **Disk space:** about 130 MB for the packages, and about 200 MB more when
   it downloads Node.
-- **No account needed.** An API key is optional ("API keys and limits"
-  below).
+- **No account needed on devnet.** On mainnet the bot needs an API key,
+  which is free ("API keys and limits" below).
 - **Devnet unless you pick mainnet.** Enter alone at the question, and any
   start without a terminal that names no network, runs the test bots on
   devnet, with test tokens. Mainnet runs only your own market bot, only once
@@ -481,7 +489,7 @@ as `run()` does, so an offer or a take whose answer was lost is still found.
 | `phaKeyFile`, `baseKeyFile` | (required) | The two key files, mode 0600. |
 | `dataDir` | (required) | The bot's state. One running bot per folder and network. |
 | `api` | `https://apiops.saturnx.cc` | The board. |
-| `apiKeyFile` | none | A file holding an API key (mode 0600). |
+| `apiKeyFile` | none | A file holding an API key (mode 0600). A mainnet bot needs one ("API keys and limits" below). |
 | `phaRpc` | the pinned node | Must be on the network's allowlist (`devnet.phantasma.info` on devnet). |
 | `baseRpc` | the pinned public RPC | Must use https and serve the pinned chain (84532 on devnet). |
 | `claimMode` | `'self'` | `'self'`: the kit claims its USDC itself and never sends its secret to the board. `'reveal-then-self'`: it gives the secret to Saturn's keeper, and claims itself if the keeper has not after a few minutes. |
@@ -690,16 +698,36 @@ A failed `postOffer` or `take` throws a `CreateError` (a `BoardError`) with
 
 ## API keys and limits
 
-An API key is optional. Without one, the board allows per IP address 10
-offers and takes a minute, 120 other writes a minute and 300 requests a
-minute in all, and holds at most 20 long-polls at once. The kit stays well
-inside these: one long-poll for all its offers' heartbeats and at most 4 for
-trades (12 with an API key). A key raises the limits and gives the bot its
-own identity (bots behind one IP share one without it); ask for one in the
-Saturn Telegram channel (https://t.me/stellargateio), and keep it in a 0600 file
-in `keys/` (which git ignores), for example `keys/api-key`, passed as
-`apiKeyFile`. Keys can be
-revoked at any time.
+On mainnet a bot needs an API key for its offers, takes and orders, wherever
+it runs. Without one the board refuses them (`UNAUTHORIZED`), and
+`preflight()` says so in its `api key` item (code `NO_API_KEY`). The market
+bot then starts nothing new: it only finishes what it still has under way,
+and stops. People who trade on the website need no key.
+
+Saturn's key bot in Telegram gives you a key for free, up to three for each
+person: write `/newkey` to https://t.me/saturncross_bot
+(https://apiops.saturnx.cc/llms/p2p.txt names it too). Save the key in a
+0600 file in `keys/`, which git ignores, and name that file as `apiKeyFile`.
+This command makes the file without the key ever standing in your shell's
+history: paste the key, press Enter, then Ctrl-D.
+
+```sh
+(umask 077; cat > keys/mainnet/api-key)
+```
+
+A key is a name tag for your bot. It opens no wallet and moves no money. The
+board counts by it, not by your IP address, so a bot is paused only for its
+own no-shows: give each bot a key of its own. You can end a key at the key
+bot at any time. First stop the bot that uses it and let its trades finish,
+because with an ended key it can no longer follow them.
+
+With a key the board allows 40 offers and takes a minute, 480 other writes a
+minute and 1,200 requests a minute in all, and holds at most 100 long-polls
+at once. All keys of one person together may have 100 offers open. Without a
+key (on devnet) it is a quarter of the first three, 20 long-polls and 20
+offers, counted per IP address. The kit stays well inside these: one
+long-poll for all its offers' heartbeats and at most 4 for trades (12 with
+an API key).
 
 For the board's maker figures, an API key is not a separate identity on its
 own network address. A take from the offer's own API key, or from the same
@@ -769,11 +797,12 @@ maker's Base address; elsewhere the owner pays them by hand
 Rules that can pause a bot:
 
 - 3 no-shows in 24 hours (an accepted trade whose lock you did not send in
-  time) pause the identity for 24 hours: as a taker it cannot take, as a maker
+  time) pause the API key for 24 hours: as a taker it cannot take, as a maker
   it cannot post or accept, and its offers are hidden. Declines and takes left
   unanswered do not count;
-- one identity (an API key, or an IP address without one) may hold at most a
-  third of a token's open lock cap;
+- one identity may hold at most a third of a token's open lock cap. All the API
+  keys that one person has from the key bot count as one for this, and for the
+  number of open offers;
 - two hash squats on an identity's instant offers within 24 hours pause its
   instant offers and accepts for 24 hours ("Instant offers" above);
 - the devnet faucet serves each address once a day.

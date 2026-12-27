@@ -51,6 +51,26 @@ setting changes.
   not ask `/me` (its `api key` item points to the `board` item), and the dry
   run does not read the feed or the reference price once the offers got no
   answer.
+- A sale ends again with the default settings. Before its first claim the
+  kit looks up when the buyer's USDC lock was mined. It searched the logs
+  for that, and `mainnet.base.org` answers no log search, so a seller bot
+  with `claimMode: self` never claimed and both sides got their coins back.
+  Now it starts from the transaction the board names, and proves it by its
+  receipt on Base. The logs are searched only when that receipt does not
+  hold this very lock.
+- A trade the board does not know (one of the old service, for example),
+  for which the kit locked nothing, is asked for every ten minutes instead
+  of every 2.5 s, and let go a day after it began. `close()` no longer
+  waits for it.
+- A mainnet bot needs an API key for its offers, takes and orders, wherever
+  it runs: the board refuses them without one. Saturn's key bot in Telegram,
+  https://t.me/saturncross_bot, gives you a key for free (`README.md`, "API
+  keys and limits"). Without a key the market bot starts nothing new, and
+  says where to get one; it only finishes the offers and trades it still has
+  under way, and stops. The market bot's example config looks for the key in
+  `keys/mainnet/api-key`, and `preflight()` has a failed `api key` item on
+  mainnet (code `NO_API_KEY`) when there is none.
+- `README.md` says that the test network is closed for now.
 
 ## 0.3.1 (21 November 2026)
 

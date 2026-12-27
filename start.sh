@@ -604,6 +604,9 @@ market_setup() {
   say "  Phantasma: the tokens it sells, at least 1.1 SOUL, and a few KCAL for its sends (each one can cost up to 3 KCAL)."
   say "  Base: the USDC it buys with, and a little ETH for gas (each transaction at most 0.002 ETH under the kit's fee caps)."
   say ""
+  say "It also needs an API key for its offers, takes and orders. Saturn's key bot in Telegram gives you one for free: write /newkey to https://t.me/saturncross_bot"
+  say "Save the key alone in keys/mainnet/api-key: type (umask 077; cat > keys/mainnet/api-key), paste the key, press Enter, then Ctrl-D."
+  say ""
   say "Wrote $MARKET_CONFIG, the market bot's config. It lists nothing yet, so the bot lists and takes nothing until you add your offers:"
   say '  "offers" are sell offers and "bids" buy offers: amounts in whole tokens and prices in USDC per whole token, as text, such as'
   say '  "offers": [{ "symbol": "TAZ", "total": "500", "min": "20", "max": "100", "price": "<your price>" }]'

@@ -31,7 +31,7 @@
 import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile, readFile, readdir, stat, chmod } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile, readFile, readdir, stat, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -40,7 +40,7 @@ import { PhantasmaKeys, Transaction } from 'phantasma-sdk-ts';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { decodeFunctionData, keccak256, parseTransaction, recoverTransactionAddress, type AbiEvent } from 'viem';
 import {
-  createKit, resolvePolicy, tokenToRaw, usdcToRaw, CHECK_CODES, FLOW_CODES, SIGNER_CODES, SAFETY, SafetyError,
+  NO_API_KEY_TEXT, createKit, resolvePolicy, tokenToRaw, usdcToRaw, CHECK_CODES, FLOW_CODES, SIGNER_CODES, SAFETY, SafetyError,
   type Kit, type KitOptions, type KitInternals, type LocalOffer, type LocalTrade, type OfferInput, type Policy, type Reference
 } from '../src/index.js';
 import { hexToDecimal, decimalToHex, sha256Hex, hashOfSecret, makeSecretRecord } from '../src/codec.js';
@@ -1629,6 +1629,82 @@ function fakeProcess(isTTY?: boolean) {
   };
   return { p, kills, hangUp: () => signals.emit('SIGHUP') };
 }
+
+describe('the market bot on mainnet needs an API key', () => {
+  /** The runner on a fake kit, with its config in its folder, and the key's file there when it has a key. */
+  async function onMainnet(kit: FakeKit, vt: VTime, o: { key?: string; argv?: string[]; config?: object } = {}) {
+    const out = sink(), signals = new EventEmitter(), cwd = await tempDir(), built: KitOptions[] = [];
+    const cfg = { ...JSON.parse(await readKitFile('examples/market.mainnet.example.json')), offers: [{ symbol: 'TAZ', total: '100', min: '10', max: '50', price: '1.5' }], ...o.config };
+    await writeFile(join(cwd, MARKET_CONFIG), JSON.stringify(cfg));
+    await mkdir(join(cwd, 'keys', 'mainnet'), { recursive: true });
+    if (o.key !== undefined) await writeFile(join(cwd, 'keys', 'mainnet', 'api-key'), o.key, { mode: 0o600 });
+    if (!o.key) kit.preflightItems = [...kit.preflightItems, { name: 'api key', ok: false, code: 'NO_API_KEY', text: NO_API_KEY_TEXT }];
+    const p = runBot({
+      role: 'market', argv: ['--mainnet', ...(o.argv ?? [])], cwd, env: { KIT_ALLOW_MAINNET: '1' }, out: out.out, signals, now: vt.now, sleep: vt.sleep,
+      makeKit: async (x) => { built.push(x); return kit as unknown as BotKit; }
+    });
+    return { p, out, signals, built, cwd, text: () => out.lines.join('\n') };
+  }
+
+  test('without one nothing starts: it says where to get a key and how to save it; a key file that is not there yet, or is empty, counts as none', async () => {
+    for (const key of [undefined, '']) {
+      const vt = new VTime(), kit = new FakeKit(vt.now), r = await onMainnet(kit, vt, { key });
+      assert.equal(await drive(vt, r.p), 1);
+      assert.deepEqual(kit.calls.map((c) => c.fn), ['close'], 'nothing posted, taken or run');
+      assert.equal(r.built[0]!.apiKeyFile, undefined);
+      assert.match(r.text(), /preflight FAIL api key: This bot has no API key\. .* Saturn's key bot in Telegram gives you one for free: write \/newkey to https:\/\/t\.me\/saturncross_bot \(https:\/\/apiops\.saturnx\.cc\/llms\/p2p\.txt names it too\)\./);
+      assert.match(r.text(), /Save the key alone in \.\/keys\/mainnet\/api-key: type \(umask 077; cat > \.\/keys\/mainnet\/api-key\), paste the key, press Enter, then Ctrl-D\.$/m);
+      assert.match(r.text(), /Not starting: api key \(above\) stops the start\. Nothing was sent\./);
+    }
+    // An older config names no file for it, and another one a file whose name the shell would not take as it is.
+    const vt = new VTime(), older = await onMainnet(new FakeKit(vt.now), vt, { config: { apiKeyFile: null } });
+    assert.equal(await drive(vt, older.p), 1);
+    assert.match(older.text(), /Then name that file in the config: "apiKeyFile": "\.\/keys\/mainnet\/api-key"\./);
+    const named = await onMainnet(new FakeKit(vt.now), vt, { config: { apiKeyFile: "./my bot's key" } });
+    assert.equal(await drive(vt, named.p), 1);
+    assert.ok(named.text().includes(`cat > './my bot'\\''s key')`), named.text());
+  });
+
+  test('with one it starts and lists its offers', async () => {
+    const vt = new VTime(), kit = new FakeKit(vt.now), r = await onMainnet(kit, vt, { key: 'sat_made_up_for_this_test\n' });
+    await until(vt, () => kit.count('run') >= 1, 'the start');
+    assert.equal(kit.count('postOffer'), 1);
+    assert.equal(r.built[0]!.apiKeyFile, join(r.cwd, 'keys', 'mainnet', 'api-key'));
+    r.signals.emit('SIGINT');
+    assert.equal(await drive(vt, r.p), 0);
+  });
+
+  test('without one it still finishes what it has under way, lists and takes nothing, and stops by itself', async () => {
+    const vt = new VTime(), kit = new FakeKit(vt.now);
+    await kit.postOffer({ side: 'sell', symbol: 'TAZ', total: '100', min: '10', max: '50', price: '1.5' });
+    kit.trades = [runningTrade(7)];
+    kit.calls = [];
+    const r = await onMainnet(kit, vt, { config: { take: [{ symbol: 'TAZ', amount: '10', maxPrice: '1.6', everyS: 120 }] } });
+    await until(vt, () => kit.count('cancelOffer') === 1, 'the offer cancelled', { stepMs: 1_000 });
+    assert.match(r.text(), /Without an API key the bot lists and takes nothing\. It only finishes what it has under way \(1 open offer\(s\) and 1 running trade\(s\)\), and then it stops\./);
+    assert.equal(await kit.policy!.accept!({} as Trade, { offer: {} as LocalOffer, checks: { ok: true as const } }), false, 'a take that comes now is not accepted');
+    for (let i = 0; i < 60; i++) await vt.advance(5_000);
+    assert.equal(kit.running, true, 'run() still carries the trade');
+    kit.trades = [{ ...runningTrade(7), endedAt: vt.now() } as LocalTrade];
+    assert.equal(await drive(vt, r.p), 0);
+    assert.deepEqual([kit.count('postOffer'), kit.count('buyUpTo'), kit.count('sellDownTo')], [0, 0, 0]);
+    assert.match(r.text(), /Every trade of this bot is finished, and its offers are cancelled\. Stopped\./);
+  });
+
+  test('its dry run says the same, and passes only when a start would finish something', async () => {
+    const vt = new VTime(), idle = await onMainnet(new FakeKit(vt.now), vt, { argv: ['--dry-run'] });
+    assert.equal(await drive(vt, idle.p), 1);
+    assert.match(idle.text(), /Would list: sell 100 TAZ/);
+    assert.match(idle.text(), /A real start would stop here: api key \(above\)\./);
+    const kit = new FakeKit(vt.now);
+    kit.trades = [runningTrade(7)];
+    const busy = await onMainnet(kit, vt, { argv: ['--dry-run'] });
+    assert.equal(await drive(vt, busy.p), 0, busy.text());
+    assert.match(busy.text(), /It only finishes what it has under way \(1 running trade\(s\)\)/);
+    assert.doesNotMatch(busy.text(), /Would list/);
+    assert.equal(kit.count('run'), 0);
+  });
+});
 
 describe('guardProcess (mainOf): a lost output or a hangup never cuts a clean stop short', () => {
   test('EPIPE (a log pipe that closed) and EIO (a terminal that is gone) on stdout or stderr are swallowed; any other error still throws', () => {
