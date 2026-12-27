@@ -13,7 +13,9 @@
  *      that is not decimal text, or an offer outside the kit's token table
  *      stops it before anything is read or sent);
  *   2. refuses mainnet unless --mainnet and KIT_ALLOW_MAINNET=1 are both
- *      given AND the kit release has mainnet pins (this release has them);
+ *      given AND the kit release has mainnet pins (this release has them).
+ *      On mainnet the bot also needs an API key (`apiKeyFile`). Without one
+ *      it starts nothing new: it only finishes what it still has under way;
  *   3. createKit (the 0600 key files, the RPC allowlist, the pinned chain,
  *      the crash-safe store) and preflight (reads only); it does not start
  *      when a check its trading depends on fails;
@@ -51,7 +53,7 @@
  * command line. Every line printed goes through redact(): no key, control
  * token or swap secret is ever printed.
  */
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -641,6 +643,30 @@ const BOOK_CALL = { retries: 1, maxRetryAfter: 10, timeoutMs: 8_000 } as const;
 const TAKE_SEEN_MS = 600_000;
 /** Preflight items that do not stop a start (the bot reports them; each step checks its own funds again). */
 const WARN_ONLY: ReadonlySet<string> = new Set(['phantasma balance', 'base balance', 'api key']);
+
+/** Whether the config's API key file is there with something in it. Whatever else is wrong with it (who may read it, a link) createKit refuses. */
+async function hasApiKey(cfg: Pick<BotConfig, 'apiKeyFile'>, cwd: string): Promise<boolean> {
+  if (!cfg.apiKeyFile) return false;
+  try {
+    return (await stat(resolve(cwd, cfg.apiKeyFile))).size > 0;
+  } catch (e) {
+    return (e as { code?: unknown } | null)?.code !== 'ENOENT';
+  }
+}
+
+/** How to give the bot its API key: a file that only its owner can read, written without the key ever being on a command line. */
+function saveApiKey(cfg: Pick<BotConfig, 'apiKeyFile'>): string {
+  const file = cfg.apiKeyFile ?? './keys/mainnet/api-key';
+  const word = /^[\w./-]+$/.test(file) ? file : `'${file.replace(/'/g, "'\\''")}'`;
+  return `Save the key alone in ${file}: type (umask 077; cat > ${word}), paste the key, press Enter, then Ctrl-D.${cfg.apiKeyFile ? '' : ` Then name that file in the config: "apiKeyFile": "${file}".`}`;
+}
+
+/** What the bot still has to finish, in words: its open offers and its running trades. Empty when there is nothing. */
+async function underWay(kit: BotKit): Promise<string> {
+  const offers = (await kit.store.listOffers()).filter((k) => k.closedAt == null).length;
+  const trades = (await kit.store.listTrades()).filter((t) => !t.endedAt).length;
+  return [...(offers ? [`${offers} open offer(s)`] : []), ...(trades ? [`${trades} running trade(s)`] : [])].join(' and ');
+}
 
 const usage = (role: Role) => [
   `Usage: npm run ${role} [-- --config <file>] [--dry-run] [--mainnet]`,
@@ -1739,6 +1765,7 @@ export async function runBot(o: RunBotOptions): Promise<number> {
     say(`Refused: ${gate}`);
     return 1;
   }
+  const keyless = cfg.network === 'mainnet' && !(await hasApiKey(cfg, cwd));
   const dryRun = flags['dry-run'] === true;
   let guard: ReturnType<typeof readOnlyTransports> | null = null;
   try {
@@ -1760,7 +1787,8 @@ export async function runBot(o: RunBotOptions): Promise<number> {
   }
   let kit: BotKit;
   try {
-    kit = await (o.makeKit ?? createKit)(kitOptions(cfg, { cwd, mainnet, env, log: kitLog, internals: guard ? guard.internals : o.internals }));
+    // A key file that is not there yet means no key, and the preflight says so.
+    kit = await (o.makeKit ?? createKit)(kitOptions(keyless ? { ...cfg, apiKeyFile: null } : cfg, { cwd, mainnet, env, log: kitLog, internals: guard ? guard.internals : o.internals }));
   } catch (e) {
     const missing = e instanceof SafetyError && e.code === 'KEY_FILE' && /cannot be opened \(ENOENT\)/.test(e.detail);
     say(`The bot did not start: ${explain(e)}${missing ? ` Make the key files with: ${role === 'market' ? MARKET_KEYS_COMMAND : 'npx tsx examples/new-keys.ts'}` : ''}`);
@@ -1769,13 +1797,20 @@ export async function runBot(o: RunBotOptions): Promise<number> {
   try {
     const usdc = P2P_CONFIG[cfg.network].base.usdcSymbol;
     const report = await kit.preflight();
-    const blocking = printPreflight(report, cfg, say);
+    let blocking = printPreflight(report, cfg, say);
+    // Without an API key nothing new starts. Coins in a running trade still have to come home.
+    const left = blocking.length === 1 && blocking[0] === 'api key' ? await underWay(kit) : '';
+    if (left) {
+      blocking = [];
+      cfg = { ...cfg, offers: [], take: [] };
+      say(`Without an API key the bot lists and takes nothing. It only finishes what it has under way (${left}), and then it stops.`);
+    } else if (blocking.includes('api key')) say(saveApiKey(cfg));
     if (dryRun) return await dryRunRest(kit, cfg, { say, usdc, blocking, refused: guard!.refused, now, ...(prices ? { prices } : {}) });
     if (blocking.length) {
       say(`Not starting: ${blocking.join(', ')} (above) stops the start. Nothing was sent.`);
       return 1;
     }
-    return await trade(kit, cfg, { say, usdc, now, sleep, signals: o.signals ?? process, ...(prices ? { prices } : {}) });
+    return await trade(kit, cfg, { say, usdc, now, sleep, signals: o.signals ?? process, onlyFinish: left !== '', ...(prices ? { prices } : {}) });
   } finally {
     await kit.close().catch((e) => say(`The data directory could not be released cleanly (${explain(e)}).`));
   }
@@ -1804,7 +1839,8 @@ async function readPriceKeys(files: PriceKeyFiles | undefined, cwd: string): Pro
 
 /**
  * Print the preflight; returns the names of the items that stop a start: a
- * failed item, and a token the escrow does not take on this network
+ * failed item (on mainnet also a missing API key), and a token the escrow
+ * does not take on this network
  * (TOKEN_OFF, which the kit's report counts as passed) when this config
  * trades it. A failed or off escrow item of a token the config does not
  * trade stops nothing.
@@ -1816,7 +1852,7 @@ export function printPreflight(report: PreflightReport, cfg: Pick<HostedBotConfi
   for (const i of report.items) {
     const off = i.code === 'TOKEN_OFF';
     say(`preflight ${off ? 'off' : i.ok ? 'ok' : 'FAIL'} ${i.name}: ${i.text}`);
-    if ((i.ok && !off) || WARN_ONLY.has(i.name)) continue;
+    if ((i.ok && !off) || (WARN_ONLY.has(i.name) && i.code !== 'NO_API_KEY')) continue;
     const m = /^escrow (\S+)$/.exec(i.name);
     if (m && !used.has(m[1]!)) continue;
     blocking.push(i.name);
@@ -2470,6 +2506,8 @@ export interface TradeOptions {
   sleep: SleepFn;
   /** The first SIGINT or SIGTERM stops gracefully (offers cancelled, trades finished); a second one ends at once. */
   signals: SignalSource;
+  /** List and take nothing: cancel the bot's offers, finish its running trades and return, as after a first Ctrl-C. */
+  onlyFinish?: boolean;
   /** Run as one session of a host (TradeSession) rather than until a Ctrl-C. */
   session?: TradeSession;
   /**
@@ -2495,7 +2533,7 @@ export async function trade(kit: BotKit, cfg: HostedBotConfig, x: TradeOptions):
     say(line);
   };
   const runCtl = new AbortController();
-  let stopping = session?.stopping === true;
+  let stopping = session?.stopping === true || x.onlyFinish === true;
   let forced = false;
   let paused = false;
   let finished = false;

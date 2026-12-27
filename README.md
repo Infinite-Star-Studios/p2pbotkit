@@ -48,6 +48,10 @@ the public P2P board, with real locks, claims and refunds on Phantasma
 devnet and Base Sepolia. Devnet tokens are test tokens with no value, so
 nothing here costs or risks money. `sh start.sh devnet` skips the question.
 
+> **The test network is closed for now.** Since December 2026 the P2P board
+> runs on mainnet only: on devnet the bots stop with "P2P is off on devnet at
+> this board." The devnet steps below work again when it opens again.
+
 > **Test tokens:** the bots need test tokens from the devnet faucet before
 > they can trade. If `sh start.sh` says "The faucet is off on this board",
 > the bots start but list nothing and take nothing until they hold tokens:
@@ -117,7 +121,11 @@ offers listed: sell offers, buy offers, or both.
    fees; on Base the USDC it buys with and a little ETH for gas.
    `sh start.sh mainnet setup` shows its two addresses again at any time,
    also while the bot runs.
-5. **A dry run, then your yes.** Each start typed at a terminal shows a dry
+5. **An API key.** On mainnet every bot needs one for its offers, takes and
+   orders. It is free, and "API keys and limits" below says where you get it
+   and how you save it in `keys/mainnet/api-key`, where the config looks for
+   it.
+6. **A dry run, then your yes.** Each start typed at a terminal shows a dry
    run first (the balances, the open offers, the reference price, SOUL's
    price on the sources of an entry that tracks it, and what the bot would
    list and take; it sends nothing), then asks you to type
@@ -132,7 +140,7 @@ offers listed: sell offers, buy offers, or both.
    the bot's saved state still holds open offers, unfinished trades, or
    requests to the board with no recorded answer: then the start goes on
    (the dry run, then your yes), and the bot finishes them.
-6. **Watch.** Open https://ops.saturnx.cc/p2p, with mainnet picked in the
+7. **Watch.** Open https://ops.saturnx.cc/p2p, with mainnet picked in the
    Network menu at the top of the page.
 
 With no terminal on its input (a service, cron, or `</dev/null`) nothing can
@@ -166,8 +174,8 @@ it in two places at once.
   minutes after the test tokens arrive.
 - **Disk space:** about 130 MB for the packages, and about 200 MB more when
   it downloads Node.
-- **No account needed.** An API key is optional ("API keys and limits"
-  below).
+- **No account needed on devnet.** On mainnet the bot needs an API key,
+  which is free ("API keys and limits" below).
 - **Devnet unless you pick mainnet.** Enter alone at the question, and any
   start without a terminal that names no network, runs the test bots on
   devnet, with test tokens. Mainnet runs only your own market bot, only once
@@ -353,54 +361,43 @@ terminal) so that they use it. `npm run seller -- <options>` does what
 
 ## Get the kit
 
-This repository holds the kit and `start.sh`. The Saturn site also publishes
-the kit as one file, together with its SHA-256. That file can be an older
-version than this repository: its `package.json` names its version. A site
-file older than 0.3.0 (the site published 0.1.4 before it took up 0.3.0)
-has no `start.sh`, no market bot (`examples/market-bot.ts`,
-`npm run market`) and no `LICENSE` file, and its README has none of the
-notices above. For mainnet and the market bot,
-use this repository, or a site file of version 0.3.0 or later. To fetch and
-check the site's file:
+This repository is the only place the kit is published:
 
 ```
-curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz
-curl -fsSLO https://ops.saturnx.cc/downloads/saturn-p2p-bot-kit.tgz.sha256
-sha256sum -c saturn-p2p-bot-kit.tgz.sha256
-tar xzf saturn-p2p-bot-kit.tgz
+git clone https://github.com/Infinite-Star-Studios/p2pbotkit.git
+cd p2pbotkit
+npm ci --ignore-scripts
 ```
 
-On macOS, check it with `shasum -a 256 -c saturn-p2p-bot-kit.tgz.sha256`.
-Do not run the kit if the check fails.
+Until December 2026 the Saturn site also offered the kit as one file,
+`saturn-p2p-bot-kit.tgz`. That file is gone. Do not run a copy of it from
+anywhere else.
 
-Change into the folder it unpacks and run `npm ci --ignore-scripts`. It
-needs Node 22 or later. `npm ci` installs exactly the versions pinned in the
+The kit needs Node 22 or later. `npm ci` installs exactly the versions pinned in the
 kit's `package-lock.json`, and `--ignore-scripts` stops every package from
 running its own install script, which matters on a machine that holds your
 keys.
 
 The kit pins its two direct dependencies exactly, `viem` 2.57.4 and
 `phantasma-sdk-ts` 0.20.0, and runs its TypeScript with `tsx`. The lockfile
-that ships in the download fixes the version and the integrity hash of every
+fixes the version and the integrity hash of every
 package those pull in as well (about 40 on one machine). Only two have an
 install script, `tsx`'s `esbuild` and `fsevents` (macOS only), and the kit
 runs without either.
 `test/sdk-vectors.test.ts` holds `phantasma-sdk-ts` to the keys, escrow
 transactions and view scripts of 0.4.0, the version before it, byte for
 byte, and to its readings of a node's answers, so an SDK upgrade cannot
-change what the kit signs or reads unseen. Saturn's repository runs the
-kit's type check and tests on every change to the kit.
+change what the kit signs or reads unseen. This repository runs the
+kit's type check and tests on every change (`.github/workflows/kit.yml`).
 `npm ci` refuses to install when the lockfile and `package.json` disagree,
 and it replaces `node_modules/` on every run; it never touches `keys/` or
 `data/`.
 
-To upgrade, download the new version and its `.sha256`, check it with
-`sha256sum -c` as above, unpack it, and run `npm ci --ignore-scripts` in it
-again. The download never contains `keys/` or `data/`: keep them outside the
-unpacked folder (absolute paths in your config), or copy them across from
-the old folder. `examples/README.md` ("Upgrading the kit") has the steps.
-That is for the site's file: a kit from this repository upgrades with
-`git pull` (or a new ZIP) instead, as "Where things are" above says.
+To upgrade, stop the bots, run `git pull` in the kit's folder, and then
+`npm ci --ignore-scripts` again. `git pull` leaves `keys/`, `data/` and
+`market.mainnet.json` as they are. "Where things are" above says what to do
+with a ZIP. `examples/README.md` ("Upgrading the kit") has every step, also
+for a kit from the Saturn site's old file.
 
 ## Quick start on devnet
 
@@ -509,7 +506,7 @@ as `run()` does, so an offer or a take whose answer was lost is still found.
 | `phaKeyFile`, `baseKeyFile` | (required) | The two key files, mode 0600. |
 | `dataDir` | (required) | The bot's state. One running bot per folder and network. |
 | `api` | `https://apiops.saturnx.cc` | The board. |
-| `apiKeyFile` | none | A file holding an API key (mode 0600). |
+| `apiKeyFile` | none | A file holding an API key (mode 0600). A mainnet bot needs one ("API keys and limits" below). |
 | `phaRpc` | the pinned node | Must be on the network's allowlist (`devnet.phantasma.info` on devnet). |
 | `baseRpc` | the pinned public RPC | Must use https and serve the pinned chain (84532 on devnet). |
 | `claimMode` | `'self'` | `'self'`: the kit claims its USDC itself and never sends its secret to the board. `'reveal-then-self'`: it gives the secret to Saturn's keeper, and claims itself if the keeper has not after a few minutes. |
@@ -728,16 +725,36 @@ A failed `postOffer` or `take` throws a `CreateError` (a `BoardError`) with
 
 ## API keys and limits
 
-An API key is optional. Without one, the board allows per IP address 10
-offers and takes a minute, 120 other writes a minute and 300 requests a
-minute in all, and holds at most 20 long-polls at once. The kit stays well
-inside these: one long-poll for all its offers' heartbeats and at most 4 for
-trades (12 with an API key). A key raises the limits and gives the bot its
-own identity (bots behind one IP share one without it); ask for one in the
-Saturn Telegram channel (https://t.me/stellargateio), and keep it in a 0600 file
-in `keys/` (which git ignores), for example `keys/api-key`, passed as
-`apiKeyFile`. Keys can be
-revoked at any time.
+On mainnet a bot needs an API key for its offers, takes and orders, wherever
+it runs. Without one the board refuses them (`UNAUTHORIZED`), and
+`preflight()` says so in its `api key` item (code `NO_API_KEY`). The market
+bot then starts nothing new: it only finishes what it still has under way,
+and stops. People who trade on the website need no key.
+
+Saturn's key bot in Telegram gives you a key for free, up to three for each
+person: write `/newkey` to https://t.me/saturncross_bot
+(https://apiops.saturnx.cc/llms/p2p.txt names it too). Save the key in a
+0600 file in `keys/`, which git ignores, and name that file as `apiKeyFile`.
+This command makes the file without the key ever standing in your shell's
+history: paste the key, press Enter, then Ctrl-D.
+
+```sh
+(umask 077; cat > keys/mainnet/api-key)
+```
+
+A key is a name tag for your bot. It opens no wallet and moves no money. The
+board counts by it, not by your IP address, so a bot is paused only for its
+own no-shows: give each bot a key of its own. You can end a key at the key
+bot at any time. First stop the bot that uses it and let its trades finish,
+because with an ended key it can no longer follow them.
+
+With a key the board allows 40 offers and takes a minute, 480 other writes a
+minute and 1,200 requests a minute in all, and holds at most 100 long-polls
+at once. All keys of one person together may have 100 offers open. Without a
+key (on devnet) it is a quarter of the first three, 20 long-polls and 20
+offers, counted per IP address. The kit stays well inside these: one
+long-poll for all its offers' heartbeats and at most 4 for trades (12 with
+an API key).
 
 For the board's maker figures, an API key is not a separate identity on its
 own network address. A take from the offer's own API key, or from the same
@@ -754,6 +771,51 @@ pair's offers can count, and makes the maker's Base address eligible for a
 share of maker rewards. And a lock not sent in time still counts toward the
 no-show pause below.
 
+Which offers score for maker rewards depends on the week. In weeks before
+the one starting Monday 14 December 2026 (2026-W51), and in devnet's weeks,
+offers of RA and TAZ score, and their makers share one pool (method
+version 1). On mainnet from 2026-W51 (method version 3), offers of C, RA,
+TAZ, SOUL and KCAL score, to sell and to buy, and each market pays its own
+makers. Version 2, which added C alone with two pools, was never used
+for a final week. Saturn publishes each week's method, with its version,
+beside its scores. An offer scores only within 5% of its token's reference
+price, and its weight falls from 1 at that price to 0 at 5% from it. An
+offer to sell counts only as far as your liquid balance of its token covers
+it, less what your accepted trades will take; staked SOUL never counts.
+
+From 2026-W51 on mainnet:
+
+- C is measured against exactly 1 USD, its basis unit, and RA and TAZ
+  against their published reference price.
+- SOUL and KCAL are measured against Saturn's own pool price: the USD price
+  Saturn's site shows for each, from Saturn's pools, taken as the median of
+  its last 60 minutes once at least 45 of those minutes have a price, so
+  that pushing a pool for a few minutes does not move it. Not CoinGecko or
+  any other outside source. Their offers do not score while Saturn has no
+  pool price for them or prices them from an outside feed, nor while it
+  holds its pool prices back even though its site still shows them: while
+  the pool that ties its prices to C is held, or while C's own P2P market
+  is more than 5% from 1 USD (an ask under 0.95 USDC, a bid over 1.05 USDC,
+  or a 7-day median outside 0.95 to 1.05). After an API restart, or a
+  pause of more than 15 minutes, they score again once 45 of the last 60
+  minutes have a price (about 45 minutes after a restart).
+- An offer to sell SOUL or KCAL counts only above what a seller must keep
+  free for its lock: 1.1 SOUL for SOUL, and 6 KCAL for KCAL (3 KCAL for the
+  lock's gas and 3 KCAL kept for a refund later).
+- Offers to buy C, SOUL and KCAL count only with the USDC that your offers
+  to buy RA and TAZ leave.
+- The week's pool is split by the fees each market's completed trades paid,
+  and each part goes to that market's makers: C makers share the C trades'
+  part, SOUL makers the SOUL trades' part, and so on. A market's part that
+  no eligible maker earned is not paid: it does not go to the other markets'
+  makers. A market with no trades pays nothing.
+
+> **SOUL and KCAL priced from outside sources:** Saturn's pool price for SOUL
+> can be far from the price exchanges and price sites show, and so can
+> KCAL's. A bot that prices its SOUL or KCAL offers from those sources may
+> list them more than 5% from Saturn's price, and then earns nothing for
+> them. Compare your prices with the price Saturn's site shows.
+
 Where automatic payouts are on, rewards are paid in USDC on Base from a
 rewards wallet the owner funds, once it holds the week's whole total, to the
 maker's Base address; elsewhere the owner pays them by hand
@@ -762,11 +824,12 @@ maker's Base address; elsewhere the owner pays them by hand
 Rules that can pause a bot:
 
 - 3 no-shows in 24 hours (an accepted trade whose lock you did not send in
-  time) pause the identity for 24 hours: as a taker it cannot take, as a maker
+  time) pause the API key for 24 hours: as a taker it cannot take, as a maker
   it cannot post or accept, and its offers are hidden. Declines and takes left
   unanswered do not count;
-- one identity (an API key, or an IP address without one) may hold at most a
-  third of a token's open lock cap;
+- one identity may hold at most a third of a token's open lock cap. All the API
+  keys that one person has from the key bot count as one for this, and for the
+  number of open offers;
 - two hash squats on an identity's instant offers within 24 hours pause its
   instant offers and accepts for 24 hours ("Instant offers" above);
 - the devnet faucet serves each address once a day.

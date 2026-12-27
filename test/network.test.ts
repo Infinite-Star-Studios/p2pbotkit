@@ -58,13 +58,19 @@ function failing(make: (url: string, init: RequestInit | undefined) => unknown) 
   return { f, calls };
 }
 
-/** A fetch that never answers: it rejects as Node's does when its signal aborts (the signal's reason). */
+/**
+ * A fetch that never answers: it rejects as Node's does when its signal aborts
+ * (the signal's reason). A real one has an open connection, which keeps Node
+ * running until then. The timer stands for it: AbortSignal.timeout keeps
+ * nothing running, and Node 22 would end the test before the wait is over.
+ */
 function silent() {
   const calls: string[] = [];
   const f = ((u: string | URL | Request, init?: RequestInit) => new Promise<Response>((_ok, fail) => {
     calls.push(String(u));
     const s = init?.signal;
-    const stop = () => fail(s?.reason ?? new DOMException('This operation was aborted', 'AbortError'));
+    const connection = setInterval(() => {}, 1_000);
+    const stop = () => { clearInterval(connection); fail(s?.reason ?? new DOMException('This operation was aborted', 'AbortError')); };
     if (s?.aborted) stop();
     else s?.addEventListener('abort', stop, { once: true });
   })) as typeof fetch;

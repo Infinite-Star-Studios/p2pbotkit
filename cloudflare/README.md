@@ -23,7 +23,7 @@ Workers Paid plan: $5 a month.
 | A terminal: Ctrl-C, `--dry-run`, the mainnet "yes" | An HTTP control API behind a token: `dry-run`, `start` (on mainnet with `{"mainnet": true}`, your yes), `stop` (one Ctrl-C), `halt` (two). |
 | `market.mainnet.json` | `bots.json`, a file on your machine only: `npm run deploy` uploads it as the Worker's `BOTS_CONFIG` secret. No call to the control API can change what a bot trades, and your prices and limits never enter the repository. |
 | Long-polls for heartbeats and trades | Plain polls every 5 s. A Worker holds at most six requests waiting for their answers at once, and a held long-poll would make a chain read wait behind it. |
-| Your own IP address | Cloudflare's addresses, shared with other customers: give each bot an API key, so the board counts its limits and its record by the key, not by an address it shares. The price sources of an entry that tracks SOUL's price count their keyless limits by that shared address too: give the Worker their keys where they take one (step 3 of "Set it up"). |
+| Your own IP address | Cloudflare's addresses, shared with other customers. The board counts a bot's limits and its record by its API key, which every mainnet bot needs. The price sources of an entry that tracks SOUL's price count their keyless limits by that shared address too: give the Worker their keys where they take one (step 3 of "Set it up"). |
 
 ## What it costs
 
@@ -55,8 +55,9 @@ Workers Paid plan: $5 a month.
 - The bot's two key files, made as for any bot
   (`npx tsx examples/new-keys.ts --dir keys/mainnet --name market` in the
   kit's folder), or the ones it has.
-- An API key for each bot (recommended; needed for instant offers): ask in
-  the Saturn Telegram channel (https://t.me/stellargateio).
+- An API key for each bot (needed on mainnet, and for instant offers).
+  Saturn's key bot in Telegram gives you one for free: write `/newkey` to
+  https://t.me/saturncross_bot
 
 ## Moving a bot here from another host
 
@@ -162,8 +163,8 @@ All commands run in this folder (`cloudflare/`).
    npx wrangler secret put MARKET_API_KEY
    ```
 
-   The API key is optional, and recommended; a bot that lists an instant
-   offer needs it (its start is refused without it).
+   A mainnet bot needs the API key, and so does a bot that lists an instant
+   offer: its start is refused without it.
 
    The control token, kept in a 0600 file for your own calls:
 

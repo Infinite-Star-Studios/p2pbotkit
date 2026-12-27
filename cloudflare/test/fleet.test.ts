@@ -410,7 +410,12 @@ describe('start: the gates, then running', () => {
     assert.equal(r.status, 409);
     assert.match(String(r.body.error), /KIT_ALLOW_MAINNET = "1"/);
     assert.equal(w.opts.length, 0, 'nothing built, nothing read');
-    const w2 = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1' });
+    // On mainnet the board takes nothing from a bot without an API key: it says so instead of running for nothing.
+    const w1 = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1' }), noKey = await w1.fleet.start('market', { mainnet: true });
+    assert.equal(noKey.status, 409);
+    assert.match(String(noKey.body.error), /^Set the secret MARKET_API_KEY first \(npx wrangler secret put MARKET_API_KEY\)/);
+    assert.equal(w1.opts.length, 0, 'no kit was made for it');
+    const w2 = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1', MARKET_API_KEY: 'sat_made_up' });
     const ok = await w2.fleet.start('market', { mainnet: true });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
     assert.equal(w2.opts[0]!.allowMainnet, true);
@@ -1301,7 +1306,7 @@ describe('the dry run', () => {
 describe('races and redeploys', () => {
   test('a stop or a halt that comes while a start\'s preflight runs cancels the start: the bot stays stopped, with no alarm', async () => {
     for (const call of ['halt', 'stop'] as const) {
-      const w = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1' });
+      const w = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1', MARKET_API_KEY: 'sat_made_up' });
       const kit = new FakeKit(w.vt.now, 'mainnet');
       let release!: () => void;
       kit.preflightGate = new Promise<void>((r) => { release = r; });
@@ -1377,7 +1382,7 @@ describe('races and redeploys', () => {
   });
 
   test('a running bot whose entry leaves bots.json stops with the config it last ran with, then needs a new start; it never resumes on its own', async () => {
-    const w = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1' });
+    const w = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1', MARKET_API_KEY: 'sat_made_up' });
     assert.equal((await w.fleet.start('market', { mainnet: true })).status, 200);
     await session(w);
     const kit = w.kits.get('market')!;
@@ -1401,7 +1406,7 @@ describe('races and redeploys', () => {
     assert.equal(after.mode, 'stopped');
     assert.match(String(after.note), /Stopped cleanly after it left bots\.json/);
     // A deploy that brings it back: it stays stopped until a new start, with its dry run and its yes.
-    const w3 = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1' }, w2);
+    const w3 = world({ market: mainnetBot() }, { KIT_ALLOW_MAINNET: '1', MARKET_API_KEY: 'sat_made_up' }, w2);
     await w3.fleet.wake();
     await session(w3);
     assert.equal(kit.count('run'), 3, 'no session of its own after it came back');

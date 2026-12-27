@@ -9,6 +9,13 @@ minor release. To upgrade, follow `examples/README.md`, "Upgrading the kit".
 
 ## Unreleased
 
+This repository is now the only place the kit is published: the Saturn site no
+longer offers `saturn-p2p-bot-kit.tgz`. The READMEs install and upgrade with
+`git`, and say how to move over from that file. The kit's type check and tests
+run here on every change (`.github/workflows/kit.yml`). `README.md` now says
+which offers score for maker rewards from 2026-W51 (it was only in the copy
+the site packed).
+
 The bots can run on Cloudflare (`cloudflare/`): one Durable Object runs
 every bot of a `bots.json`, in sessions driven by its alarm, with each
 bot's keys in Worker secrets and its records in the object's SQLite. On a
@@ -229,6 +236,28 @@ setting changes.
   names the Worker's network, with no advice about a machine's internet
   connection or "Behind a proxy", which a Worker's owner has no way to set.
   On a machine nothing changes.
+- A sale ends again with the default settings. Before its first claim the
+  kit looks up when the buyer's USDC lock was mined. It searched the logs
+  for that, and `mainnet.base.org` answers no log search, so a seller bot
+  with `claimMode: self` never claimed and both sides got their coins back.
+  Now it starts from the transaction the board names, and proves it by its
+  receipt on Base. The logs are searched only when that receipt does not
+  hold this very lock.
+- A trade the board does not know (one of the old service, for example),
+  for which the kit locked nothing, is asked for every ten minutes instead
+  of every 2.5 s, and let go a day after it began. `close()` no longer
+  waits for it.
+- A mainnet bot needs an API key for its offers, takes and orders, wherever
+  it runs: the board refuses them without one. Saturn's key bot in Telegram,
+  https://t.me/saturncross_bot, gives you a key for free (`README.md`, "API
+  keys and limits"). Without a key the market bot starts nothing new, and
+  says where to get one; it only finishes the offers and trades it still has
+  under way, and stops. The market bot's example config looks for the key in
+  `keys/mainnet/api-key`, and `preflight()` has a failed `api key` item on
+  mainnet (code `NO_API_KEY`) when there is none. On Cloudflare the `start`
+  of such a bot is refused until its secret `<NAME>_API_KEY` is set, and one
+  that runs already goes on to finish its trades.
+- `README.md` says that the test network is closed for now.
 
 ## 0.3.1 (21 November 2026)
 

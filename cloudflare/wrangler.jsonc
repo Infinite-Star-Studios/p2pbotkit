@@ -31,7 +31,7 @@
   // Then (npx wrangler secret put <NAME>), for each bot of bots.json, by its name in capitals ("market" -> MARKET_...):
   //   MARKET_PHA_KEY     the bot's Phantasma key file, as it is: npx wrangler secret put MARKET_PHA_KEY < keys/mainnet/market-pha.json
   //   MARKET_BASE_KEY    the bot's Base key file, as it is
-  //   MARKET_API_KEY     optional, recommended: the bot's API key for the board
+  //   MARKET_API_KEY     the bot's API key for the board: needed on mainnet
   //   MARKET_STORE_KEY   optional: 64 hex digits that seal its control tokens and swap secrets at rest
   // and once for the Worker:
   //   CONTROL_TOKEN      32 or more random characters: openssl rand -hex 32 | npx wrangler secret put CONTROL_TOKEN

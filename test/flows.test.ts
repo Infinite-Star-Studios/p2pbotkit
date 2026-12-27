@@ -31,7 +31,7 @@ import { inflateSync } from 'node:zlib';
 import { PhantasmaKeys, Transaction } from 'phantasma-sdk-ts';
 import { generatePrivateKey } from 'viem/accounts';
 import { decodeFunctionData, keccak256, parseTransaction, recoverTransactionAddress, type AbiEvent } from 'viem';
-import { createKit, createHostedKit, newSignGuards, SqlBackend, FLOW_CODES, SafetyError, type Kit, type KitOptions, type HostedKitOptions, type SqlDatabase, type StepResult, type Policy } from '../src/index.js';
+import { NO_API_KEY_TEXT, createKit, createHostedKit, newSignGuards, SqlBackend, FLOW_CODES, SafetyError, type Kit, type KitOptions, type HostedKitOptions, type SqlDatabase, type StepResult, type Policy } from '../src/index.js';
 import { BoardError } from '../src/errors.js';
 import { hexToDecimal, decimalToHex, sha256Hex, hashOfSecret } from '../src/codec.js';
 import { P2P_CONFIG, P2P_TOKENS, BOARD, phaPinned, baseDeployed } from '../src/pins.js';
@@ -1287,6 +1287,55 @@ describe('a sell offer from start to finish, both sides stepped', () => {
     assertClean(b);
   });
 
+  test('a Base node that answers no log search: the seller still claims, for the board says which transaction holds the lock and its receipt proves it', async () => {
+    const w = world();
+    w.base.logs = async () => { throw new Error('eth_getLogs is not served here'); };
+    const { s, b, id } = await sellOfferTaken(w);
+    await stepBoth(w, s, b, id, async () => !!(await s.kit.store.getTrade(id))?.endedAt && !!(await b.kit.store.getTrade(id))?.endedAt);
+    assert.equal(w.board.trades.get(id)!.t.status, 'done');
+    assert.deepEqual([w.base.count('claim'), w.pha.count('claim'), w.board.reveals.length], [1, 1, 0]);
+  });
+
+  test('the board names another transaction as the buyer\'s lock: its receipt holds no such lock, so the logs are searched, and the claim goes out all the same', async () => {
+    const w = world();
+    let asked = 0;
+    const logs = w.base.logs.bind(w.base);
+    w.base.logs = async (q) => { asked++; return logs(q); };
+    const { s, b, id } = await sellOfferTaken(w);
+    for (let i = 0; i < 40 && w.board.trades.get(id)!.t.status !== 'base_locked'; i++) {
+      await s.kit.step(id, { acceptAfterS: 0, claimWatchS: 0 });
+      if (w.board.trades.get(id)!.t.status !== 'base_locked') await b.kit.step(id, { acceptAfterS: 0, claimWatchS: 0 });
+      w.vt.ms += 2_000;
+    }
+    assert.equal(w.board.trades.get(id)!.t.status, 'base_locked');
+    w.board.trades.get(id)!.t.baseLockTx = '0x' + 'ab'.repeat(32);
+    const before = asked;
+    await stepUntil(w, s, id, () => w.base.count('claim') === 1);
+    assert.ok(asked > before, 'the logs were searched');
+  });
+
+  test('a trade the board does not know, with nothing locked: asked again every ten minutes, and let go after a day; a board that does not answer is asked again soon', async () => {
+    const w = world();
+    const { s, b, id } = await sellOfferTaken(w);
+    await s.kit.step(id, { acceptAfterS: 3600 });
+    const kept = w.board.trades.get(id)!;
+    w.board.trades.delete(id);
+    for (const h of [s, b]) {
+      const r = await h.kit.step(id);
+      assert.deepEqual([r.outcome, r.waitingFor, r.nextAt - w.vt.ms], ['waiting', 'board', 600_000]);
+    }
+    w.board.trades.set(id, kept);
+    assert.notEqual((await b.kit.step(id)).text, 'The board does not know this trade.', 'it is there again, and the trade goes on');
+    w.board.trades.delete(id);
+    w.vt.ms += 24 * 3600_000;
+    for (const h of [s, b]) {
+      const r = await h.kit.step(id);
+      assert.equal(r.outcome, 'finished');
+      assert.ok((await h.kit.store.getTrade(id))!.endedAt);
+    }
+    assert.equal(w.pha.count('lock') + w.base.count('lockWithPermit'), 0);
+  });
+
   test('approve exactly, then lock, without a permit (usePermit false)', async () => {
     const w = world();
     const { s, b, id } = await sellOfferTaken(w, { buyerOpts: { usePermit: false } });
@@ -1849,6 +1898,16 @@ describe('preflight and the kit object', () => {
     kits.push(skew);
     const r2 = await skew.preflight();
     assert.equal(r2.items.find((i) => i.name === 'clock')?.code, 'CLOCK_SKEW', 'a clock 10 minutes off is reported');
+  });
+
+  test('preflight: on mainnet a bot without an API key has a failed item that says where to get one; with a key, or on devnet, it has none', async () => {
+    const w = world(), keyItem = async (over: Parameters<typeof kitFor>[2]) => (await (await kitFor(w, await newBot(w), over)).kit.preflight()).items.find((i) => i.name === 'api key');
+    w.base.chain = P2P_CONFIG.mainnet.base.chainId;
+    const mainnet = { network: 'mainnet' as const, allowMainnet: true, env: { KIT_ALLOW_MAINNET: '1' } }, none = await keyItem(mainnet);
+    assert.deepEqual([none?.ok, none?.code, none?.text], [false, 'NO_API_KEY', NO_API_KEY_TEXT]);
+    assert.notEqual((await keyItem({ ...mainnet, apiKey: 'sat_made_up_for_this_test' }))?.code, 'NO_API_KEY');
+    w.base.chain = P2P_CONFIG.devnet.base.chainId;
+    assert.equal(await keyItem({}), undefined);
   });
 
   test('preflight: a token the escrow does not take on this network passes with code TOKEN_OFF; paused locks and other bounds still fail', async () => {

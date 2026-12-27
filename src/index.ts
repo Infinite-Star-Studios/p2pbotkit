@@ -36,7 +36,7 @@
  * host's secret store, and the records live in a StoreBackend (SqlBackend,
  * store-sql.ts, on the host's SQLite).
  */
-import { P2P_CONFIG, DEFAULT_API, PHA_HASH_VECTORS, MAX_FEE_BPS, P2P_TOKENS, SOUL_RESERVE, CLOCK_SKEW_MAX, networkProblem, phaRpcProblem, baseRpcProblem, type P2PNetConfig } from './pins.js';
+import { P2P_CONFIG, BOARD_GUIDE, KEY_BOT, DEFAULT_API, PHA_HASH_VECTORS, MAX_FEE_BPS, P2P_TOKENS, SOUL_RESERVE, CLOCK_SKEW_MAX, networkProblem, phaRpcProblem, baseRpcProblem, type P2PNetConfig } from './pins.js';
 import { SafetyError, SAFETY } from './errors.js';
 import { redactedLog, errorText, redact, type LogFn } from './redact.js';
 import { loadKeys, readSecretFile, knownRoleProblem, type LoadedKeys, type KeySecrets } from './keys.js';
@@ -444,6 +444,9 @@ function makeKit(x: {
   return Object.freeze(kit);
 }
 
+/** What the owner of a mainnet bot without an API key reads. Its preflight item has the code NO_API_KEY. */
+export const NO_API_KEY_TEXT = `This bot has no API key. On mainnet the board takes a bot's offers, takes and orders only with one. Saturn's key bot in Telegram gives you one for free: write /newkey to ${KEY_BOT} (${BOARD_GUIDE} names it too).`;
+
 /**
  * Pins, vectors, paused, fee, bounds, caps, balances, clock skew (section 6.3). Reads only; a failed read is a failed
  * item. A token the escrow takes no locks of on this network is an item that passes, with code TOKEN_OFF.
@@ -534,6 +537,8 @@ async function preflight(x: { network: Network; keys: LoadedKeys; board: BoardCl
     } catch (e) {
       fail('api key', `Could not read /me (${errorText(e)}).`);
     }
+  } else if (x.network === 'mainnet') {
+    fail('api key', NO_API_KEY_TEXT, 'NO_API_KEY');
   }
   return Object.freeze({
     network: x.network, ok: items.every((i) => i.ok), address: x.keys.address, items: Object.freeze(items),

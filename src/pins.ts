@@ -407,6 +407,10 @@ export const PHA_HASH_VECTORS: readonly Readonly<{ secret: string; digest: strin
 
 /** The board the kit talks to unless told otherwise. */
 export const DEFAULT_API = 'https://apiops.saturnx.cc';
+/** Saturn's key bot in Telegram. Whoever writes /newkey to it gets an API key. */
+export const KEY_BOT = 'https://t.me/saturncross_bot';
+/** What the board says about itself, in plain text. It names the key bot too, should that ever be another one. */
+export const BOARD_GUIDE = 'https://apiops.saturnx.cc/llms/p2p.txt';
 
 /**
  * Addresses whose keys a bot must never hold (check 68): Saturn's admin key,

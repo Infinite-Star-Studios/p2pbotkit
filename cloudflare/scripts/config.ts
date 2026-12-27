@@ -81,7 +81,7 @@ export function readBotsFile(file: string, now: number = Date.now()): BotsFile {
     // With rebuy: entries that buy the same token, whose past buys a change of one charges to the other again.
     if (sized) for (const l of rebuySharedWords(b.cfg.rebuy ?? {}, usdc)) lines.push(`  rebuy: ${l}`);
     if (b.cfg.network === 'mainnet' && !b.cfg.baseRpc) lines.push('  baseRpc: none; on mainnet give it a Base RPC of your own (Cloudflare\'s addresses are shared, and the public RPC limits each address)');
-    const apiKey = b.cfg.offers.some((w) => w.mode === 'instant') ? `${b.prefix}_API_KEY (needed: it lists an instant offer)` : `${b.prefix}_API_KEY (recommended)`;
+    const apiKey = b.cfg.offers.some((w) => w.mode === 'instant') ? `${b.prefix}_API_KEY (needed: it lists an instant offer)` : `${b.prefix}_API_KEY (${b.cfg.network === 'mainnet' ? 'needed on mainnet' : 'recommended'})`;
     // The keys of the price sources it tracks that take one: secrets of the whole Worker, one each, which every bot shares.
     const priceKeys = trackedSources(b.cfg.offers).filter((s) => KEYED_SOURCES.has(s)).map((s) => PRICE_KEY_SECRETS[s as keyof PriceKeys]);
     const shared = priceKeys.length ? `; ${priceKeys.join(' and ')} (optional, ${priceKeys.length > 1 ? 'one each' : 'one'} for the whole Worker)` : '';

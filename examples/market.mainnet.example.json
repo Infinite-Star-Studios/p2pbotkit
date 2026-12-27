@@ -1,7 +1,7 @@
 {
   "network": "mainnet",
   "api": "https://apiops.saturnx.cc",
-  "apiKeyFile": null,
+  "apiKeyFile": "./keys/mainnet/api-key",
   "keys": { "pha": "./keys/mainnet/market-pha.json", "base": "./keys/mainnet/market-base.json" },
   "dataDir": "./data/market",
   "offers": [],

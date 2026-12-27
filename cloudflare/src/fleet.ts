@@ -84,7 +84,7 @@
  *   halt             stopped at once, its trades left where they are (as two Ctrl-C)
  * No call changes a config: the configs are bots.json, deployed with the Worker.
  */
-import { P2P_CONFIG, SqlBackend, networkProblem, tokenOf, newSignGuards, type HostedKitOptions, type SqlDatabase } from '../../src/index.js';
+import { NO_API_KEY_TEXT, P2P_CONFIG, SqlBackend, networkProblem, tokenOf, newSignGuards, type HostedKitOptions, type SqlDatabase } from '../../src/index.js';
 import { redact } from '../../src/redact.js';
 import {
   parseHostedConfig, trade, printPreflight, dryRunRest, readOnlyTransports, explain, describeOffer, plainAmount, trackedSources, usdText, SESSION_PAUSED, SIZE_EVERY_S,
@@ -1136,6 +1136,10 @@ export class Fleet {
     if (off) return reply(409, { name, error: off });
     const missing = this.#secretsProblem(def);
     if (missing) return reply(409, { name, error: missing });
+    // Only here: a bot that runs already goes on without its key, for its trades still have to end.
+    if (cfg.network === 'mainnet' && secret(this.#host.env, `${def.prefix}_API_KEY`) === undefined) {
+      return reply(409, { name, error: `Set the secret ${def.prefix}_API_KEY first (npx wrangler secret put ${def.prefix}_API_KEY). ${NO_API_KEY_TEXT}` });
+    }
     const lines: string[] = [];
     const say = (l: string) => { lines.push(`[${name}] ${redact(l, 2000)}`); this.#line(name, `[${name}] ${l}`); };
     const kitLog = (l: string) => { lines.push(redact(l, 2000)); this.#line(name, l); };

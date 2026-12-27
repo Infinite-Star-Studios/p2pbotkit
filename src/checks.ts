@@ -1144,8 +1144,13 @@ export async function reveal(d: CheckDeps, trade: Trade, recIn: LocalTrade): Pro
  *        settled, only its replacement is issued (`o.follow`, the open
  *        journal intent), at its nonce; otherwise CLAIM_IN_FLIGHT.
  * The intent carries the claim's re-check (61: state, deadline, time left).
+ *
+ * `o.baseLockTx` is what the board says of the buyer's lock transaction. It only
+ * tells where to look: check 55 reads its receipt from the chain, and searches
+ * the logs when that receipt does not hold this very lock. Without it a node
+ * that answers no log search would keep every sale from its claim.
  */
-export async function selfClaim(d: CheckDeps, recIn: LocalTrade, o: { follow?: Intent | null } = {}): Promise<CheckResult<'claimBase'>> {
+export async function selfClaim(d: CheckDeps, recIn: LocalTrade, o: { follow?: Intent | null; baseLockTx?: string | null } = {}): Promise<CheckResult<'claimBase'>> {
   const rec = (await d.store.getTrade(recIn.id)) ?? recIn;
   if (rec.role !== 'S') return refuse(problem('SELF_CLAIM', 'Only the seller holds the secret.'));
   const inFlight = await sendInFlight(d, rec.id, 'claimBase', o.follow);
@@ -1179,7 +1184,7 @@ export async function selfClaim(d: CheckDeps, recIn: LocalTrade, o: { follow?: I
   // only its simulation, which carries the secret too) the secret has left: a later claim runs 59 and 61 only.
   const claimedBefore = !!rec.txs.claimBase || (await d.store.getJournal(rec.id)).intents.some((i) => i.kind === 'claimBase');
   if (lock.state === 1 && !rec.secretSentAt && !rec.revealedAt && !claimedBefore) {
-    const c = await sendChecks(d, cfg, sec, rec, bBase, rec.txs.baseLock ?? null);
+    const c = await sendChecks(d, cfg, sec, rec, bBase, o.baseLockTx ?? null);
     const why = !c.ok ? c.problem : await claimReadiness(d, cfg);
     if (why) return refuse(problem('FIRST_CLAIM', `The secret has never left this kit, so the reveal's checks run first: ${why.text}`, { retry: why.retry }));
   }

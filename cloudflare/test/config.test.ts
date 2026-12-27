@@ -39,7 +39,7 @@ test('bots.json: missing, not JSON, a bad config, too large for a secret, or usa
     assert.match(r.lines.join('\n'), /keeps listed: sell 30 TAZ \(1 to 5 per trade\) at 1\.08 USDC/);
     assert.match(r.lines.join('\n'), /every 600 s: buy up to 1 RA at most 2\.10 USDC/);
     assert.match(r.lines.join('\n'), /baseRpc: none; on mainnet give it a Base RPC of your own/);
-    assert.match(r.lines.join('\n'), /secrets: MARKET_PHA_KEY, MARKET_BASE_KEY; MARKET_API_KEY \(recommended\)/);
+    assert.match(r.lines.join('\n'), /secrets: MARKET_PHA_KEY, MARKET_BASE_KEY; MARKET_API_KEY \(needed on mainnet\)/);
     assert.equal(r.minified, JSON.stringify({ market }), 'the secret\'s value: the same JSON, minified');
     writeFileSync(f, JSON.stringify({ market: { ...market, baseRpc: 'https://base-mainnet.example/v2/abc' } }));
     assert.doesNotMatch(readBotsFile(f).lines.join('\n'), /baseRpc: none/);
@@ -89,14 +89,14 @@ test('bots.json with entries that track SOUL\'s price: their words, the lowest p
       '  keeps listed: buy 200000 SOUL (350 to 50000 per trade) tracking the average of SOUL on kucoin, gate and coingecko -3%, never above 0.0032 USDC',
       // 1 USDC for 350 SOUL: 0.002857..., rounded up to a price the bid can list at.
       '    as a bid it lists down to 0.002858 USDC: at a lower price its smallest trade (350 SOUL) is worth under 1 USDC, the least one trade may be, and it is not listed then',
-      '  secrets: MARKET_PHA_KEY, MARKET_BASE_KEY; MARKET_API_KEY (recommended); MARKET_STORE_KEY (optional); COINMARKETCAP_KEY and COINGECKO_KEY (optional, one each for the whole Worker)'
+      '  secrets: MARKET_PHA_KEY, MARKET_BASE_KEY; MARKET_API_KEY (needed on mainnet); MARKET_STORE_KEY (optional); COINMARKETCAP_KEY and COINGECKO_KEY (optional, one each for the whole Worker)'
     ]);
     assert.equal(r.minified, JSON.stringify({ market }));
     // Only the exchanges, which take no key: no price key is named. One aggregator that takes one: that one alone.
     writeFileSync(f, JSON.stringify({ market: { ...market, offers: [{ ...sell, track: { ...sell.track, source: ['kucoin', 'gate'] } }], bids: [] } }));
     r = readBotsFile(f);
     assert.equal(r.ok, true, r.lines.join('\n'));
-    assert.equal(r.lines.at(-1), '  secrets: MARKET_PHA_KEY, MARKET_BASE_KEY; MARKET_API_KEY (recommended); MARKET_STORE_KEY (optional)');
+    assert.equal(r.lines.at(-1), '  secrets: MARKET_PHA_KEY, MARKET_BASE_KEY; MARKET_API_KEY (needed on mainnet); MARKET_STORE_KEY (optional)');
     assert.doesNotMatch(r.lines.join('\n'), /as a bid/, 'a tracked sell has no lowest price to say');
     writeFileSync(f, JSON.stringify({ market: { ...market, offers: [], bids: [{ ...bid, min: '1000', track: { ...bid.track, source: 'coingecko' } }] } }));
     r = readBotsFile(f);
