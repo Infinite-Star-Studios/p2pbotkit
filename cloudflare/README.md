@@ -21,7 +21,8 @@ Workers Paid plan: $5 a month.
 | Keys in two 0600 files | The same two files' content in Worker secrets (`MARKET_PHA_KEY`, `MARKET_BASE_KEY`), checked exactly as the files are. |
 | The store in `data/` | The same records, rules and checks in the object's own SQLite. A record is durable before anything the bot sends after it goes out (the object's output gate holds every request until its writes are stored). |
 | A terminal: Ctrl-C, `--dry-run`, the mainnet "yes" | An HTTP control API behind a token: `dry-run`, `start` (on mainnet with `{"mainnet": true}`, your yes), `stop` (one Ctrl-C), `halt` (two). |
-| `market.mainnet.json` | `bots.json`, a file on your machine only: `npm run deploy` uploads it as the Worker's `BOTS_CONFIG` secret. No call to the control API can change what a bot trades, and your prices and limits never enter the repository. |
+| `market.mainnet.json` | `bots.json`, a file on your machine only: `npm run deploy` uploads it as the Worker's `BOTS_CONFIG` secret, and your prices and limits never enter the repository. A call to the control API can change nothing of it but prices, and each only inside a range you set there (`priceRange`). |
+| New prices: the bot reads its config file again while it runs | A call: `POST /bots/<name>/prices` ("New prices by a call", below). |
 | Long-polls for heartbeats and trades | Plain polls every 5 s. A Worker holds at most six requests waiting for their answers at once, and a held long-poll would make a chain read wait behind it. |
 | Your own IP address | Cloudflare's addresses, shared with other customers. The board counts a bot's limits and its record by its API key, which every mainnet bot needs. The price sources of an entry that tracks SOUL's price count their keyless limits by that shared address too: give the Worker their keys where they take one (step 3 of "Set it up"). |
 
@@ -116,6 +117,15 @@ All commands run in this folder (`cloudflare/`).
               "track": { "source": ["kucoin", "gate", "coingecko"], "marginPct": 3, "limitPrice": "0.0032" } }]
    ```
 
+   To change a price later without a deploy, give its entry the lowest and
+   the highest price it may ever get, beside its `price`: the running bot
+   then takes new ones by a call ("New prices by a call", below).
+
+   ```json
+   "offers": [{ "symbol": "C", "total": "100", "min": "5", "max": "100",
+                "price": "1.05", "priceRange": { "min": "1.00", "max": "1.20" } }]
+   ```
+
    - **Never commit `bots.json`** (`.gitignore` leaves it out): it holds
      your prices and your limits, which the board never shows, and the
      address of your Base RPC.
@@ -132,10 +142,13 @@ All commands run in this folder (`cloudflare/`).
    npm run check-config
    ```
 
-   It says each bot's offers in words (one that tracks SOUL's price with
-   its sources, its margin and its `limitPrice`; a bid also with the lowest
-   price it lists at, where its smallest trade is still worth the least one
-   trade may be, 1 USDC) and the secrets each bot needs.
+   It says each bot's offers in words (one with a `priceRange` with what a
+   call may set; one that tracks SOUL's price with its sources, its margin
+   and its `limitPrice`; a bid also with the lowest price it lists at, where
+   its smallest trade is still worth the least one trade may be, 1 USDC) and
+   the secrets each bot needs. It refuses a bot whose bid has a `price` at or
+   above that of its own sell of the same token (two prices swapped, say), as
+   anybody could buy from the bot and sell back to it at a profit.
 
 2. **Deploy.** `npm run deploy` checks `bots.json` again, then deploys the
    Worker with it as the `BOTS_CONFIG` secret, in one version, and prints
@@ -292,36 +305,97 @@ lines rather than JSON. Replace `<url>` with the Worker's address.
 
 | Call | What it does |
 |---|---|
-| `GET <url>/status` | Every bot: stopped, running or stopping; its addresses, open offers, the last and the next look at its balances (with `sizeFromBalances`; with `rebuy`, what it keeps), its prices (with an entry that tracks SOUL's price: each source's last price and its time, whether its key is set and whether its last read sent it, a failure and since when, and its next read, never before now; then each such entry's price now, the offer it is listed as and at what price, or why it has no price, and after a stop no price and no offer), running trades, last failure and latest lines. |
+| `GET <url>/status` | Every bot: stopped, running or stopping; its addresses, open offers, each fixed price (the one that counts now, whether it comes from `bots.json` or from a call and when, and what a call may set it to), the last and the next look at its balances (with `sizeFromBalances`; with `rebuy`, what it keeps), its tracked prices (with an entry that tracks SOUL's price: each source's last price and its time, whether its key is set and whether its last read sent it, a failure and since when, and its next read, never before now; then each such entry's price now, the offer it is listed as and at what price, or why it has no price, and after a stop no price and no offer), running trades, last failure and latest lines. |
 | `GET <url>/bots/market/logs?n=200` | The bot's latest lines (the ones since the object last started; Cloudflare's logs keep them all). |
 | `POST <url>/bots/market/dry-run` | What it would list and take now; sends nothing. A stopped bot only (it opens the bot's store). |
 | `POST <url>/bots/market/start` | The preflight, then it runs. Mainnet: the body `{"mainnet": true}`. |
+| `POST <url>/bots/market/prices` | New prices for its entries, at once and with no deploy: the body `{"offers": {"C": "1.08"}, "bids": {"C": "1.00"}}`. Only for entries with a `priceRange`, and only inside it (below). |
 | `POST <url>/bots/market/stop` | One Ctrl-C: no new offers or takes; it cancels its offers, finishes its trades (on mainnet that can take hours), then stops. |
 | `POST <url>/bots/market/halt` | Two Ctrl-C: it stops at once and cancels nothing. Its offers lapse within 90 s and its trades wait in its store: a stopped bot sends no lock, claim or refund, so a lock it owes and does not send in time is its no-show (3 in 24 hours pause it). Start it again soon. |
 
 A stop or a halt sent while a start's preflight runs cancels that start:
 the bot stays stopped.
 
-The token can start, stop and halt the bots and read their lines; it can
-neither change what they trade nor read a key. If it leaks, put a new one
-in place (`npx wrangler secret put CONTROL_TOKEN`, as in step 3). For a
-second gate in front of the API, Cloudflare Access can protect the Worker's
-address.
+The token can start, stop and halt the bots, read their lines, and set
+prices inside the ranges `bots.json` gives; without a `priceRange` there, it
+sets none. It can change nothing else of what they trade, and never read a
+key. If it leaks, put a new one in place
+(`npx wrangler secret put CONTROL_TOKEN`, as in step 3). For a second gate in
+front of the API, Cloudflare Access can protect the Worker's address.
+
+## New prices by a call
+
+A call gives a running bot new prices with no deploy, for every token. The
+session that runs has them at once, and reprices the listed offers in place
+within seconds: they keep their numbers, their trades and their amounts
+(`../examples/README.md`, "New prices while the bot runs", has the rules,
+also for a take made at the moment of the change, and names the three new
+prices that take a new listing).
+
+1. **Once: the ranges.** In `bots.json`, give each entry whose price calls
+   may change a `priceRange` (step 1 of "Set it up"). `npm run check-config`
+   says each range; then `npm run deploy`.
+2. **Then, for new prices, a call.** `offers` names the sells and `bids` the
+   buys, by token, in USDC per whole token, written as text:
+
+   ```sh
+   curl -s -X POST -H "Authorization: Bearer $(cat control-token)" -d '{"offers": {"C": "1.08", "RA": "2.10"}, "bids": {"C": "1.00"}}' "https://p2p-bots.<your subdomain>.workers.dev/bots/market/prices?text"
+   ```
+
+   It answers with every fixed price of the bot, and `logs` says each offer
+   it reprices.
+
+- An entry the call does not name keeps its price. `null` in place of a price
+  takes a given one back: the price in `bots.json` counts again.
+- Where a bot has several entries of one token on one side, give a list with
+  a price for each, in the order of `bots.json`:
+  `{"offers": {"C": ["1.08", "1.12", null]}}`.
+- **A call counts whole or not at all.** It is refused, and no price changes,
+  when one of its prices is outside its range, or names an entry without one;
+  when an entry's price comes from another one (`track`, `follow`); and when a
+  bid would stand at or above the bot's own sell of that token, by their fixed
+  prices. So when both sides of a token move, give both in one call. The bot's
+  lines say what was refused, and why.
+- **How long a given price counts:** across sessions, a stop and a start, and
+  deploys that change no price of that bot (a new kit version, other amounts,
+  one more entry), until a call takes it back. A deploy that changes any price
+  of the bot puts all its prices back to those in `bots.json`, and the bot's
+  lines say so: before you deploy a new price, write the ones you gave by
+  calls into the file too. A given price also ends when its entry leaves
+  `bots.json`, or when a new range there leaves it out.
+- A stopped bot takes new prices too: they count from its next start, whose
+  lines, like its dry run's, name them.
+- **Choose the ranges with a leaked token in mind.** Whoever gets hold of the
+  control token can set any price inside them, and trade with the bot at it.
+  Keep them as narrow as you can, and the `max` of a token's bid under the
+  `min` of its sell: where the two overlap, they could have the bot sell low
+  and buy back high, again and again. `npm run check-config` names the tokens
+  whose ranges overlap. When the market leaves a range, deploy a new one.
+- **The other side of a token may have a price no call sets:** an entry that
+  follows the reference price or tracks SOUL's, or an order in `take`. Keep the
+  range clear of its limit too: a bid's `max` under it, a sell's `min` over it.
+  No call is compared with an entry that follows, as the bot does not know what
+  it stands at. One that tracks SOUL's price is not listed while it would meet
+  a fixed price of the bot's, but one call after the other could still have the
+  bot sell low and buy back high. `npm run check-config` names a range that
+  reaches such a limit.
+- A kit version from before this call refuses a config with a `priceRange`:
+  take it out of `bots.json` before you go back to one.
 
 ## Day to day
 
+- **New prices:** a call, with no deploy ("New prices by a call", above).
 - **A new config:** edit your `bots.json`, then `npm run deploy`. A deploy
-  restarts the object; the running session is cut off, and the next one
-  starts within half a minute, with the new config, which keeps listed what
-  it lists and cancels what it no longer lists, as a restart does on a
-  machine. To add an entry that tracks SOUL's price, or to change one's
-  `source`, `marginPct` or `limitPrice`, stop the bot first, then deploy,
-  look at its dry run, and start it again: a dry run is for a stopped bot,
-  and a deploy alone puts such a change live at the next session, with no
-  dry run before it. Stop it first too to give its last entry that tracks
-  SOUL's price a fixed price: with no such entry left, the kit's own rule
-  accepts a take on an offer the bot repriced at any price that offer had,
-  and a stop cancels every offer.
+  restarts the object at once (`code_update_strategy` in `wrangler.jsonc`:
+  without it, Cloudflare may let the old one go on for up to 5 minutes); the
+  running session is cut off, and the next one starts within half a minute,
+  with the new config. It cancels what the config no longer lists, sets new
+  prices on the offers that stay, in place, and lists what is new, as a
+  restart does on a machine. To add an entry that tracks SOUL's price, or to
+  change one's `source`, `marginPct` or `limitPrice`, stop the bot first,
+  then deploy, look at its dry run, and start it again: a dry run is for a
+  stopped bot, and a deploy alone puts such a change live at the next
+  session, with no dry run before it.
 - **A new kit version:** `git pull` in the kit's folder, `npm ci
   --ignore-scripts` in both folders, then `npm run deploy` here. The deploy
   is the whole upgrade: the next session runs the new version, with no new
@@ -398,14 +472,15 @@ address.
   config itself lists those terms at. A take is accepted only near its
   entry's price now and within its `limitPrice`; when the entry reads an
   exchange, only once that exchange has been read after the take came (the
-  bot reads it within seconds). In a bot with an entry that tracks a price,
-  an offer the bot repriced is never taken for the offer of an entry with a
-  fixed price, even once its price is that entry's; a take on a fixed
-  entry's offer is accepted at that price only, one on a following entry's
-  offer keeps the kit's rule, and any offer that no entry of its config
-  lists as it is listed now (its entry changed by a deploy, say) is
-  cancelled as each session starts, before run(), and the takes on it are
-  held. A config without such an entry keeps the kit's own rule, as before.
+  bot reads it within seconds). An offer the bot repriced is never taken for
+  the offer of an entry with a fixed price on the side of SOUL that another
+  entry tracks, even once its price is that entry's. A take on any other
+  fixed entry's offer is accepted at the offer's price, or at the one before
+  when it was made before the change; one on a following entry's offer keeps
+  the kit's rule. In a bot with an entry that tracks a price, any offer that
+  no entry of its config lists as it is listed now (the amounts of its entry
+  changed by a deploy, say) is cancelled as each session starts, before
+  run(), and the takes on it are held.
   `status` shows each source's last price, whether its key is set and
   whether its last read sent it, a failure and since when, and its next
   read; then each entry's price now and the offer it is listed as (after a
@@ -536,11 +611,17 @@ waiting at a new instance; a key deleted after it was refused or rate
 limited, its source read at once without one, and a source that failed
 without a key waiting at a new instance without one; and status in JSON
 and in lines (a source's key in the dry run's four words), its next reads
-never before now, and its entries after a clean stop.
+never before now, and its entries after a clean stop. New prices by a call
+are tested in the middle of a session, between two, and with a cut in the
+middle of the change: offers repriced in place, also when they are sized from
+the balances; a take made just before the change and one made just after it;
+the board's ten seconds; everything a call is refused for; and what a deploy
+does to a given price.
 `npm run test:workerd` runs the fleet on a real Durable Object in workerd
 (`wrangler dev`, local only, about a minute): a start, sessions that
-follow one another, a reset in the middle of a session (the next instance
-takes the store's lock over and lists nothing twice), a stop and a halt,
+follow one another, a call for a new price that wakes the running session, a
+reset in the middle of a session (the next instance takes the store's lock
+over, still has that price and lists nothing twice), a stop and a halt,
 and a bot whose offer tracks SOUL's price on KuCoin and Gate (their
 answers served inside the test Worker, which counts the reads: none again
 within a source's minute). The kit's own tests (`npm test` in the kit's
@@ -553,9 +634,10 @@ runner's offers that track SOUL's price.
 | File | What it holds |
 |---|---|
 | `bots.example.json` | The template of your `bots.json` (your bots and their configs; never committed): `npm run deploy` uploads that as the `BOTS_CONFIG` secret. |
-| `wrangler.jsonc` | The Worker: its object, its cron, its CPU limit, `KIT_ALLOW_MAINNET`, and the secrets it reads (with the two optional price keys). |
+| `wrangler.jsonc` | The Worker: its object (a deploy takes effect in it at once), its cron, its CPU limit, `KIT_ALLOW_MAINNET`, and the secrets it reads (with the two optional price keys). |
 | `src/worker.ts` | The Worker and its Durable Object (`BotFleet`). |
 | `src/fleet.ts` | The sessions, the bots' states, the control calls, and the fleet's one feed of SOUL's price (read by `../examples/soul-price.ts`). |
+| `src/prices.ts` | The prices given by a call: which entries take one and inside which range, and when a deploy ends them. |
 | `src/http.ts` | The control API and its token. |
 | `src/fetch.ts` | The fetch of every request, the price sources' included: never follows a redirect (the runtime has no redirect "error"), and fails on one as Node's fetch does (`unexpected redirect`), so the kit says it as it does on a machine. |
 | `scripts/check-config.ts`, `scripts/deploy.ts` | `npm run check-config`; `npm run deploy` (the Worker, with `bots.json` as its `BOTS_CONFIG` secret). |

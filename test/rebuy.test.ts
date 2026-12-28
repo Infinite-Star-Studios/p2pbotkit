@@ -39,7 +39,7 @@
  *     without a listing and at most once every five minutes for a listed one;
  *     a session's start that reads nothing; the wait while a sale's USDC is
  *     on its way, for ten minutes at most from the first of sales that
- *     follow each other, and three looks at most for a listed bid; recurring
+ *     follow each other, and three minutes at most for a listed bid; recurring
  *     buy orders lowered, held or left as written; the accept guard, beside
  *     the guard of the entries that track a price, with takes that wait at
  *     once (counted once accepted), a buy order being placed, a take sent
@@ -2072,8 +2072,17 @@ class RebuyKit {
 
   constructor(readonly vt: VTime, readonly network: Network = 'mainnet') {}
 
+  /** The price the board lists an offer at, where it is not the record's yet. */
+  boardPrice = new Map<number, string>();
+
   #call(fn: string, arg?: unknown): void {
     this.calls.push({ fn, arg, at: this.vt.now() });
+  }
+
+  /** As the store's patchOffer: a price joins the history, unless it is the last one there already. */
+  #record(o: LocalOffer, price: string): void {
+    o.price = price;
+    if (o.priceHistory.at(-1)?.price !== price) o.priceHistory = [...o.priceHistory, { price, at: this.vt.now() }];
   }
 
   count(fn: string): number {
@@ -2089,13 +2098,20 @@ class RebuyKit {
       this.reads.heartbeat++;
       const o = this.offers.find((x) => x.id === id);
       if (!o || o.closedAt != null) throw new BoardError('CLOSED', 409, false);
-      return { offer: { id, status: 'open', remaining: o.tazTotal, follow: null } as unknown as Offer, trades: (this.taking.has(id) ? [{ id: 0, status: 'requested' }] : []) as unknown as Trade[], waited: false };
+      return { offer: { id, status: 'open', price: this.boardPrice.get(id) ?? o.price, remaining: o.tazTotal, follow: null } as unknown as Offer, trades: (this.taking.has(id) ? [{ id: 0, status: 'requested' }] : []) as unknown as Trade[], waited: false };
     }
   };
 
   readonly store = {
     listOffers: async () => this.offers.map((o) => ({ ...o })),
     listTrades: async () => this.trades.map((t) => ({ ...t })),
+    /** A new price in the record alone: the board goes on listing the one it had. */
+    patchOffer: async (id: number, patch: { price?: string }): Promise<LocalOffer> => {
+      const o = this.offers.find((x) => x.id === id)!;
+      if (!this.boardPrice.has(id)) this.boardPrice.set(id, o.price);
+      this.#record(o, patch.price!);
+      return { ...o };
+    },
     listPending: async () => []
   };
 
@@ -2134,6 +2150,15 @@ class RebuyKit {
     const o = this.offers.find((x) => x.id === id);
     assert.ok(o, `cancel of an offer the kit does not keep (#${id})`);
     o.closedAt = this.vt.now();
+  }
+
+  /** As the kit: a fixed price for a kept offer, which joins its record and price history; the board takes it. */
+  async repriceOffer(id: number, change: { price: string }): Promise<void> {
+    this.#call('repriceOffer', { id, ...change });
+    const o = this.offers.find((x) => x.id === id && x.closedAt == null);
+    assert.ok(o, `reprice of an offer the kit does not keep open (#${id})`);
+    this.#record(o, usdcToRaw(change.price).toString());
+    this.boardPrice.delete(id);
   }
 
   async buyUpTo(o: unknown): Promise<LocalTrade[]> {
@@ -2393,7 +2418,7 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
     await stop(vt, s);
   });
 
-  test('R7: a listed bid waits for a sale\'s USDC at three looks in a row at most (MAX_WAITS), then is decided on the figures of the moment', async () => {
+  test('R7: a listed bid waits for a sale\'s USDC for three minutes at most (WAIT_MS), then is decided on the figures of the moment', async () => {
     const vt = new VTime(START);
     const kit = kitOf(vt, '100');
     const s = hostedRun(kit, owner({ SOUL: SOUL_ENTRY }));
@@ -2497,7 +2522,7 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
       'Rebuy: 60 USDC kept from SOUL sales since 2026-12-07T00:00:00Z, to buy SOUL (2 sales counted, no buy charged).',
       'Rebuy: 0 USDC kept from C sales since 2026-12-07T00:00:00Z, to buy C (no sale counted, no buy charged).',
       // Review R3-4: until when a start would hold the bids (10 minutes after #812's secret), not "10 minutes at most".
-      'Rebuy: the USDC of trade #812, a SOUL sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-12-07T01:08:00Z at the latest), and leaves a listed bid as it is for 3 looks at most, then sizes it on the figures of the moment.',
+      'Rebuy: the USDC of trade #812, a SOUL sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-12-07T01:08:00Z at the latest), and leaves a listed bid as it is for 3 minutes at most, then sizes it on the figures of the moment.',
       'Rebuy: the order to buy 50 C would take at most 40.81 C now: rebuy keeps 60 USDC to buy SOUL.',
       'Would list: sell 50000 SOUL (1000 to 20000 per trade) at 0.0030 USDC.',
       'Would not list buy 1000 C (2 to 200 per trade) at 0.98 USDC yet: this bot\'s Base address holds 100 USDC, of which 0 USDC are free for this offer (rebuy keeps 60 USDC to buy SOUL), less than the smallest trade needs (1.96 USDC).',
@@ -2810,7 +2835,7 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
     await stop(vt, s);
   });
 
-  test('K5: a take the guard holds for the USDC kept has its bid looked at at the next sync, at most once every 5 minutes for each bid; while the take waits the listing waits too (three looks at most), then it is listed again at what its USDC covers; a hold for an unread balance asks for no look', async () => {
+  test('K5: a take the guard holds for the USDC kept has its bid looked at at the next sync, at most once every 5 minutes for each bid; while the take waits the listing waits too (three minutes at most), then it is listed again at what its USDC covers; a hold for an unread balance asks for no look', async () => {
     const vt = new VTime(START);
     const { kit, s } = await withdrawn(vt);
     // A take of 90 USDC on the C bid at 30 s: held. The board shows it waiting on offer #2.
@@ -2866,7 +2891,7 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
     await stop(vt, s);
   });
 
-  test('K5: the look a held take asks for waits for that take three looks in a row at most (MAX_WAITS), then sizes the bid on the figures of the moment', async () => {
+  test('K5: the look a held take asks for waits for that take for three minutes at most (WAIT_MS), then sizes the bid on the figures of the moment', async () => {
     const vt = new VTime(START);
     const { kit, s } = await withdrawn(vt);
     await vt.to(at(30));
@@ -2898,7 +2923,7 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
       assert.equal(await dryRunRest(kit as unknown as BotKit, cfg, { say: out.out, usdc: 'USDC', blocking: [], refused: () => ({ boardWrites: 0, chainSends: 0 }), now: () => now }), 0);
       return out.lines;
     };
-    const ON_ITS_WAY = 'Rebuy: the USDC of trade #812, a SOUL sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-12-07T01:08:00Z at the latest), and leaves a listed bid as it is for 3 looks at most, then sizes it on the figures of the moment.';
+    const ON_ITS_WAY = 'Rebuy: the USDC of trade #812, a SOUL sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-12-07T01:08:00Z at the latest), and leaves a listed bid as it is for 3 minutes at most, then sizes it on the figures of the moment.';
     kit.failing.add('readFunds');
     const unread = await dryAt(START);
     assert.ok(unread.includes('Rebuy: the order to buy 50 C would take nothing now: this bot\'s USDC balance could not be read (the fake node is away), and rebuy keeps 60 USDC to buy SOUL.'), unread.join('\n'));
@@ -2924,7 +2949,7 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
       // B: #811's secret at W − 8 min and #812's at W − 1 min, neither ended: a start holds the bids until W + 2 min.
       {
         name: 'B', usdc: '100', sales: [[811, W - 8 * MIN, null], [812, W - 1 * MIN, null]],
-        holds: { until: W + 2 * MIN, names: 811, said: 'Rebuy: the USDC of trade #811, a SOUL sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-12-07T01:02:00Z at the latest), and leaves a listed bid as it is for 3 looks at most, then sizes it on the figures of the moment.' }
+        holds: { until: W + 2 * MIN, names: 811, said: 'Rebuy: the USDC of trade #811, a SOUL sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-12-07T01:02:00Z at the latest), and leaves a listed bid as it is for 3 minutes at most, then sizes it on the figures of the moment.' }
       },
       // C: #811's secret at W − 11 min and #812's at W − 3 min, neither ended: the wait from #811's secret was over at W − 1 min.
       { name: 'C', usdc: '100', sales: [[811, W - 11 * MIN, null], [812, W - 3 * MIN, null]], holds: null }
@@ -2967,46 +2992,55 @@ describe('rebuy: the runner (trade() on a fake kit, in virtual time)', () => {
     }
   });
 
-  test('review R3-6: after the owner edits a bid whose sales\' USDC is kept, the first look plans with the old listing closed, as the next look reads it: the new listing takes its place, and the next look, with nothing changed, keeps both bids; a dry run made before the start says the same', async () => {
-    const vt = new VTime(T0 + 4 * MIN);
-    const kit = kitOf(vt, '190');
-    // Before the edit: C bid #1, 125 C at 0.80 (100 USDC), and SOUL bid #2, 10,000 SOUL at 0.0030 (30 USDC), both
-    // listed before two SOUL sales (on an offer of earlier days) that keep 60 USDC for SOUL. 190 USDC now.
-    await kit.postOffer({ side: 'buy', symbol: 'C', total: '125', min: '2', max: '125', price: '0.80' });
-    vt.ms = T0 + 5 * MIN;
-    await kit.postOffer({ side: 'buy', symbol: 'SOUL', total: '10000', min: '1000', max: '10000', price: '0.0030' });
-    kit.trades.push(...[800, 801].map((id, n) => ({ ...soldOn(kit, id, T0 + (10 + 10 * n) * MIN, T0 + (11 + 10 * n) * MIN), offerId: 40 })));
-    kit.calls.length = 0;
-    vt.ms = START;
-    // The owner moved the SOUL bid's price from 0.0030 to 0.0031.
-    const cfg = owner({ SOUL: SOUL_ENTRY }, { offers: [], bids: [{ symbol: 'SOUL', total: '20000', min: '1000', max: '20000', price: '0.0031' }, { symbol: 'C', total: '1000', min: '2', max: '200', price: '0.80' }] });
-    // A dry run made then, with the board listing both offers in full, says what the start below does: the offer it
-    // would cancel is closed in the records its plan reads, as the start's records have it after its cancel (with #2
-    // read as open, it said 160 C).
-    kit.book = kit.offers.map((o) => ({ id: o.id, symbol: o.symbol, side: o.side, price: o.price, remaining: o.tazTotal })) as unknown as Offer[];
-    const dry = sink();
-    assert.equal(await dryRunRest(kit as unknown as BotKit, cfg, { say: dry.out, usdc: 'USDC', blocking: [], refused: () => ({ boardWrites: 0, chainSends: 0 }), now: () => START }), 0);
-    kit.book = [];
-    assert.deepEqual(dry.lines.filter((l) => l.startsWith('Would')), [
-      'Would cancel offer #2: the config no longer lists it.',
-      'Would list: buy 20000 SOUL (1000 to 20000 per trade) at 0.0031 USDC.',
-      'Would cancel offer #1, which has 125 C left, and list it again at what its USDC covers: buy 123.75 C (2 to 123.75 per trade) at 0.80 USDC (what its USDC covers; the config allows up to 1000 C).'
-    ], dry.lines.join('\n'));
-    assert.equal(kit.calls.length, 0, 'the dry run sends nothing');
-    const s = hostedRun(kit, cfg);
-    await settle();
-    // The start cancels #2, which the config no longer lists, then lists the SOUL bid in its place: 20,000 SOUL (62
-    // USDC: #2's 10,000 SOUL at the new price, 31 of the shared USDC, then 31 of the 60 kept), and C again at what
-    // the rest of the shared USDC covers (99 USDC; with the old listing read as open: 160 C, cut at the next look).
-    assert.deepEqual(cancels(kit), [[2, START], [1, START]], s.lines.join('\n'));
-    assert.deepEqual(posts(kit).map((o) => `${o.symbol} ${o.total}`), ['SOUL 20000', 'C 123.75'], s.lines.join('\n'));
-    // The next look, with nothing changed, changes nothing.
-    const n = kit.calls.length;
-    await vt.to(START + 3600_000 + 60_000);
-    assert.deepEqual(s.saved, [START, START + 3600_000], 'the timed look was made');
-    assert.deepEqual(kit.calls.slice(n).filter((c) => c.fn === 'postOffer' || c.fn === 'cancelOffer'), [], s.lines.join('\n'));
-    await stop(vt, s);
-  });
+  for (const edit of ['amounts', 'price'] as const) {
+    const how = edit === 'amounts'
+      ? 'edits the amounts of a bid whose sales\' USDC is kept, the first look plans with the old listing closed, as the next look reads it: the new listing takes its place'
+      : 'moves the price of a bid whose sales\' USDC is kept, the first look reprices it in place and plans with it at its new price: it is listed again at what its USDC covers';
+    test(`review R3-6: after the owner ${how}, and the next look, with nothing changed, keeps both bids; a dry run made before the start says the same`, async () => {
+      const vt = new VTime(T0 + 4 * MIN);
+      const kit = kitOf(vt, '190');
+      // Before the edit: C bid #1, 125 C at 0.80 (100 USDC), and SOUL bid #2, 10,000 SOUL at 0.0030 (30 USDC), both
+      // listed before two SOUL sales (on an offer of earlier days) that keep 60 USDC for SOUL. 190 USDC now.
+      await kit.postOffer({ side: 'buy', symbol: 'C', total: '125', min: '2', max: '125', price: '0.80' });
+      vt.ms = T0 + 5 * MIN;
+      await kit.postOffer({ side: 'buy', symbol: 'SOUL', total: '10000', min: '1000', max: '10000', price: '0.0030' });
+      kit.trades.push(...[800, 801].map((id, n) => ({ ...soldOn(kit, id, T0 + (10 + 10 * n) * MIN, T0 + (11 + 10 * n) * MIN), offerId: 40 })));
+      kit.calls.length = 0;
+      vt.ms = START;
+      // The owner moved the SOUL bid's price from 0.0030 to 0.0031, and (the first case) its min from 1,000 to 1,500.
+      const min = edit === 'amounts' ? '1500' : '1000';
+      const cfg = owner({ SOUL: SOUL_ENTRY }, { offers: [], bids: [{ symbol: 'SOUL', total: '20000', min, max: '20000', price: '0.0031' }, { symbol: 'C', total: '1000', min: '2', max: '200', price: '0.80' }] });
+      // A dry run made then, with the board listing both offers in full, says what the start below does: the offer it
+      // would cancel is closed in the records its plan reads, as the start's records have it after its cancel (with #2
+      // read as open, it said 160 C); the one it would reprice is there at its new price.
+      kit.book = kit.offers.map((o) => ({ id: o.id, symbol: o.symbol, side: o.side, price: o.price, remaining: o.tazTotal })) as unknown as Offer[];
+      const dry = sink();
+      assert.equal(await dryRunRest(kit as unknown as BotKit, cfg, { say: dry.out, usdc: 'USDC', blocking: [], refused: () => ({ boardWrites: 0, chainSends: 0 }), now: () => START }), 0);
+      kit.book = [];
+      assert.deepEqual(dry.lines.filter((l) => l.startsWith('Would')), [
+        ...(edit === 'amounts'
+          ? ['Would cancel offer #2: the config no longer lists it.', 'Would list: buy 20000 SOUL (1500 to 20000 per trade) at 0.0031 USDC.']
+          : ['Would reprice offer #2 from 0.003 to 0.0031 USDC.', 'Would cancel offer #2, which has 10,000 SOUL left, and list it again at what its USDC covers: buy 20000 SOUL (1000 to 20000 per trade) at 0.0031 USDC.']),
+        'Would cancel offer #1, which has 125 C left, and list it again at what its USDC covers: buy 123.75 C (2 to 123.75 per trade) at 0.80 USDC (what its USDC covers; the config allows up to 1000 C).'
+      ], dry.lines.join('\n'));
+      assert.equal(kit.calls.length, 0, 'the dry run sends nothing');
+      const s = hostedRun(kit, cfg);
+      await settle();
+      // The start cancels #2, which the config no longer lists (or reprices it, then cancels it as it covers more now),
+      // then lists the SOUL bid in its place: 20,000 SOUL (62 USDC: #2's 10,000 SOUL at the new price, 31 of the shared
+      // USDC, then 31 of the 60 kept), and C again at what the rest of the shared USDC covers (99 USDC; with the old
+      // listing read as open: 160 C, cut at the next look).
+      assert.deepEqual(kit.calls.filter((c) => c.fn === 'repriceOffer').map((c) => c.arg), edit === 'price' ? [{ id: 2, price: '0.0031' }] : []);
+      assert.deepEqual(cancels(kit), [[2, START], [1, START]], s.lines.join('\n'));
+      assert.deepEqual(posts(kit).map((o) => `${o.symbol} ${o.total}`), ['SOUL 20000', 'C 123.75'], s.lines.join('\n'));
+      // The next look, with nothing changed, changes nothing.
+      const n = kit.calls.length;
+      await vt.to(START + 3600_000 + 60_000);
+      assert.deepEqual(s.saved, [START, START + 3600_000], 'the timed look was made');
+      assert.deepEqual(kit.calls.slice(n).filter((c) => ['postOffer', 'cancelOffer', 'repriceOffer'].includes(c.fn)), [], s.lines.join('\n'));
+      await stop(vt, s);
+    });
+  }
 
   test('K8: an entry whose since is still to come is said at a start on a machine and by the dry run, with its time, after the sizing words; once that time has passed, nothing is said of it', async () => {
     const SOON = '2026-12-07T02:00:00Z';
@@ -3651,7 +3685,7 @@ describe('rebuy: the documents', () => {
       // K1: takes that come in together (R2-3: the bot decides on one at a time, also when the kit asks about several at once).
       'Another take on its bids counts once it is accepted: the bot decides on one take at a time, also when the kit asks about several at once, so of two that come in together and do not both fit, the first is accepted and the second waits.',
       // K5: the look a held take asks for.
-      'A take held for what is kept has its bid looked at at the next sync (in one run, a bid at most once every 5 minutes for this), as the bid\'s listing holds more than the USDC that is not kept; while a take waits on it, the bid waits too, three looks at most, as for any take.'
+      'A take held for what is kept has its bid looked at at the next sync (in one run, a bid at most once every 5 minutes for this), as the bid\'s listing holds more than the USDC that is not kept; while a take waits on it, the bid waits too, three minutes at most, as for any take.'
     ]) assert.ok(text.includes(s), s);
     assert.doesNotMatch(ex, /not a limit on accepts/);
     // K2: what is kept is counted from the trades, and can be more than the bot holds; the bids never draw on more.

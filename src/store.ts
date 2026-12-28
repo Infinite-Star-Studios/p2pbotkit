@@ -160,7 +160,7 @@ export interface TradePatch {
 
 /** What an offer record may gain after it is created (LocalOffer). */
 export interface OfferPatch {
-  /** The current fixed price; also appended to priceHistory. */
+  /** The current fixed price; it joins priceHistory, unless it is the last one there already (a change asked for again). */
   price?: string;
   follow?: FollowSettings | null;
   acceptOnTheirOwn?: boolean;
@@ -1022,7 +1022,7 @@ export class KitStore {
       const next: LocalOffer = { ...have, priceHistory: [...have.priceHistory] };
       if (patch.price !== undefined) {
         next.price = patch.price;
-        next.priceHistory.push({ price: patch.price, at: this.#now() });
+        if (next.priceHistory.at(-1)?.price !== patch.price) next.priceHistory.push({ price: patch.price, at: this.#now() });
       }
       if (patch.follow !== undefined) next.follow = patch.follow;
       if (patch.acceptOnTheirOwn !== undefined) next.acceptOnTheirOwn = patch.acceptOnTheirOwn;

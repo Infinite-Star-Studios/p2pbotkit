@@ -404,6 +404,15 @@ describe('store.ts: records', () => {
     assert.deepEqual((await s.listOffers()).map((y) => y.id), [7]);
   });
 
+  test('offers: a price set again joins the history once, with the time it was first set; one that comes back after another joins it again', async () => {
+    await s.addOffer(offer());
+    const first = (await s.patchOffer(7, { price: '1100000' })).priceHistory;
+    const again = await s.patchOffer(7, { price: '1100000' });
+    assert.equal(again.price, '1100000');
+    assert.deepEqual(again.priceHistory, first);
+    assert.deepEqual((await s.patchOffer(7, { price: '1080000' })).priceHistory.map((p) => p.price), ['1080000', '1100000', '1080000']);
+  });
+
   test('pending creates: kept before the POST under their token hash; never replaced; the send time is recorded; deleted once recorded', async () => {
     const p = pending();
     assert.deepEqual(await s.putPending(p), p);

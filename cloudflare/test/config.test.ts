@@ -8,7 +8,10 @@
  * With rebuy: what it keeps for which bids, after the sizing words; an
  * entry no new sale adds to, and one whose since is still to come, each on
  * its own line; entries that buy the same token, after the orders; and a
- * rebuy that does not fit the config, refused.
+ * rebuy that does not fit the config, refused. With a priceRange: what a call
+ * may set, ranges of a token's sell and bid that overlap, and one that
+ * reaches the limit of the bot's other side where no call sets its price. A
+ * fixed bid at or above the bot's own fixed sell: refused.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -68,6 +71,108 @@ test('bots.json: missing, not JSON, a bad config, too large for a secret, or usa
     assert.equal(r.ok, false);
     assert.equal(r.minified, null);
     assert.match(r.lines.at(-1)!, new RegExp(`a Worker secret holds at most ${SECRET_MAX_BYTES}`));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bots.json with priceRange: what a call may set, said with each entry; what a deploy does to such prices; a token whose sell and bid ranges overlap; and a range that reaches the limit of the other side where no call sets its price: an entry that follows or tracks another price, an order of the bot\'s own', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-json-'));
+  try {
+    const f = join(dir, 'bots.json');
+    const read = (o: Record<string, unknown>) => {
+      writeFileSync(f, JSON.stringify({ market: { network: 'mainnet', baseRpc: 'https://base-mainnet.example/v2/abc', ...o } }));
+      const r = readBotsFile(f);
+      return { ok: r.ok, lines: r.lines };
+    };
+    const sell = { symbol: 'C', total: '100', min: '5', max: '100', price: '1.05', priceRange: { min: '1.00', max: '1.20' } };
+    const bid = { symbol: 'C', total: '100', min: '5', max: '100', price: '0.97', priceRange: { min: '0.80', max: '0.99' } };
+    const RA = { symbol: 'RA', total: '6', min: '1', max: '2', price: '1.95' };
+    const calls = '  a call may change the prices with a range while the bot runs (POST /bots/market/prices); a deploy that changes any price here puts this file\'s prices back, all of them';
+    let r = read({ offers: [sell, RA], bids: [bid] });
+    assert.equal(r.ok, true, r.lines.join('\n'));
+    assert.deepEqual(r.lines.slice(1, 5), [
+      '  keeps listed: sell 100 C (5 to 100 per trade) at 1.05 USDC (a call may set 1.00 to 1.20)',
+      '  keeps listed: sell 6 RA (1 to 2 per trade) at 1.95 USDC',
+      '  keeps listed: buy 100 C (5 to 100 per trade) at 0.97 USDC (a call may set 0.80 to 0.99)',
+      calls
+    ]);
+    assert.doesNotMatch(r.lines.join('\n'), /sell low/);
+    r = read({ offers: [sell], bids: [{ ...bid, priceRange: { min: '0.80', max: '1.10' } }] });
+    assert.equal(r.ok, true, 'said, not refused: the owner\'s own choice');
+    assert.equal(r.lines[4], '    C: calls may bid up to 1.10 and sell from 1.00 USDC: whoever got hold of the control token could have the bot sell low, then buy back high, again and again. Ranges that do not overlap rule that out');
+    // The other side follows the reference price: a call is compared with no price of it, so a range that reaches its limit is named.
+    const follows = (limitPrice: string) => ({ symbol: 'C', total: '100', min: '5', max: '100', follow: { offsetBps: 200, limitPrice } });
+    r = read({ offers: [follows('0.99')], bids: [bid] });
+    assert.equal(r.ok, true, r.lines.join('\n'));
+    assert.equal(r.lines[4], '    C: calls may bid up to 0.99 USDC, and the bot\'s own sell that follows the reference price may go down to 0.99: a call is not compared with it, so the bot could buy at more than it sells for. A range that stays under 0.99 rules that out');
+    r = read({ offers: [sell], bids: [follows('1.10')] });
+    assert.equal(r.lines[4], '    C: calls may sell from 1.00 USDC, and the bot\'s own bid that follows the reference price may go up to 1.10: a call is not compared with it, so the bot could buy at more than it sells for. A range that stays over 1.10 rules that out');
+    for (const o of [{ offers: [follows('0.991')], bids: [bid] }, { offers: [sell], bids: [follows('0.999')] }, { offers: [follows('0.90'), sell] }]) {
+      assert.doesNotMatch(read(o).lines.join('\n'), /is not compared with it/, JSON.stringify(o));
+    }
+    // It tracks SOUL's price: never listed where the two would meet, but one call after the other sells low and buys back high.
+    const soul = { symbol: 'SOUL', total: '200000', min: '1000', max: '50000' };
+    const tracks = (marginPct: number, limitPrice: string) => ({ ...soul, track: { source: 'kucoin', marginPct, limitPrice } });
+    const drain = 'whoever got hold of the control token could have the bot sell low, then buy back high, again and again';
+    r = read({ offers: [{ ...soul, price: '0.0030', priceRange: { min: '0.0025', max: '0.0035' } }], bids: [tracks(3, '0.0032')] });
+    assert.equal(r.ok, true, 'said, not refused');
+    assert.ok(r.lines.includes(`    SOUL: calls may sell from 0.0025 USDC, and the bot's own bid that tracks SOUL's price may go up to 0.0032: the two are never listed where they would meet, but with one call after the other ${drain}. A range that stays over 0.0032 rules that out`), r.lines.join('\n'));
+    r = read({ offers: [tracks(4, '0.0025')], bids: [{ ...soul, price: '0.0024', priceRange: { min: '0.0020', max: '0.0029' } }] });
+    assert.ok(r.lines.includes(`    SOUL: calls may bid up to 0.0029 USDC, and the bot's own sell that tracks SOUL's price may go down to 0.0025: the two are never listed where they would meet, but with one call after the other ${drain}. A range that stays under 0.0025 rules that out`), r.lines.join('\n'));
+    // An order of the bot's own on the other side.
+    const RANGED = { ...RA, priceRange: { min: '1.90', max: '2.20' } };
+    r = read({ offers: [RANGED], take: { symbol: 'RA', amount: '1', maxPrice: '1.92', everyS: 600 } });
+    assert.ok(r.lines.includes(`    RA: calls may sell from 1.90 USDC, and the bot's own order buys at up to 1.92: ${drain}. A range that stays over 1.92 rules that out`), r.lines.join('\n'));
+    r = read({ bids: [{ ...RANGED, priceRange: { min: '1.80', max: '1.99' } }], take: { symbol: 'RA', amount: '1', minPrice: '1.97', everyS: 600 } });
+    assert.ok(r.lines.includes(`    RA: calls may bid up to 1.99 USDC, and the bot's own order sells at no less than 1.97: ${drain}. A range that stays under 1.97 rules that out`), r.lines.join('\n'));
+    // Ranges that keep clear of it, and the same side: nothing to say.
+    for (const o of [
+      { offers: [{ ...soul, price: '0.0034', priceRange: { min: '0.0033', max: '0.0040' } }], bids: [tracks(3, '0.0032')] },
+      { offers: [{ ...soul, price: '0.0030', priceRange: { min: '0.0025', max: '0.0035' } }, tracks(4, '0.0025')] },
+      { offers: [RANGED], take: [{ symbol: 'RA', amount: '1', maxPrice: '1.89', everyS: 600 }, { symbol: 'RA', amount: '1', minPrice: '1.95', everyS: 600 }, { symbol: 'C', amount: '1', maxPrice: '3', everyS: 600 }] }
+    ]) {
+      r = read(o);
+      assert.equal(r.ok, true, r.lines.join('\n'));
+      assert.doesNotMatch(r.lines.join('\n'), /rules that out/, JSON.stringify(o));
+    }
+    r = read({ offers: [RA], bids: [{ ...bid, priceRange: undefined }] });
+    assert.doesNotMatch(r.lines.join('\n'), /a call may/, 'nothing new is said of a bot without a range');
+    r = read({ offers: [{ ...sell, price: '1.25' }] });
+    assert.equal(r.ok, false);
+    assert.match(r.lines.join('\n'), /market: cannot be used: .*offers\[0\]: its price 1\.25 is outside its priceRange \(1\.00 to 1\.20\)/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bots.json whose fixed bid stands at or above its own fixed sell of a token, two prices swapped or a digit too many: refused, each such token named, with or without ranges; another price than a fixed one is not compared', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bots-json-'));
+  try {
+    const f = join(dir, 'bots.json');
+    const read = (o: Record<string, unknown>) => {
+      writeFileSync(f, JSON.stringify({ market: { network: 'mainnet', baseRpc: 'https://base-mainnet.example/v2/abc', ...o } }));
+      return readBotsFile(f);
+    };
+    const e = (symbol: string, price: string) => ({ symbol, total: '100', min: '5', max: '100', price });
+    let r = read({ offers: [e('C', '0.97'), e('RA', '1.95'), e('TAZ', '1.00')], bids: [e('C', '1.03'), e('RA', '1.90'), e('TAZ', '1.00')] });
+    assert.equal(r.ok, false);
+    assert.equal(r.minified, null, 'nothing to deploy');
+    assert.deepEqual(r.lines.filter((l) => l.includes('cannot be used')), [
+      '  cannot be used: its bid for C at 1.03 stands at or above its own sell at 0.97, so anybody could buy from the bot and sell back to it at a profit, again and again',
+      '  cannot be used: its bid for TAZ at 1.00 stands at or above its own sell at 1.00, so anybody could buy from the bot and sell back to it at a profit, again and again'
+    ]);
+    r = read({ offers: [{ ...e('C', '0.97'), priceRange: { min: '0.90', max: '1.20' } }], bids: [{ ...e('C', '1.03'), priceRange: { min: '0.80', max: '1.10' } }] });
+    assert.equal(r.ok, false);
+    // One bot of the file is enough to stop the deploy; the other is said as ever.
+    writeFileSync(f, JSON.stringify({ fine: { network: 'devnet', offers: [e('C', '1.03')], bids: [e('C', '0.97')] }, swapped: { network: 'devnet', offers: [e('C', '0.97')], bids: [e('C', '1.03')] } }));
+    r = readBotsFile(f);
+    assert.equal(r.ok, false);
+    assert.equal(r.lines.filter((l) => l.includes('cannot be used')).length, 1);
+    r = read({ offers: [e('C', '1.03')], bids: [e('C', '0.97')] });
+    assert.equal(r.ok, true, r.lines.join('\n'));
+    r = read({ offers: [e('C', '1.03')], bids: [{ symbol: 'C', total: '100', min: '5', max: '100', follow: { offsetBps: -200, limitPrice: '1.10' } }] });
+    assert.equal(r.ok, true, r.lines.join('\n'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -7,9 +7,11 @@
   // The kit uses node:crypto (AES-256-GCM, SHA-256) and Buffer.
   "compatibility_flags": ["nodejs_compat"],
 
-  // One Durable Object runs every bot of bots.json, on its own SQLite.
+  // One Durable Object runs every bot of bots.json, on its own SQLite. A deploy takes effect in it at once: by default
+  // Cloudflare lets the object that runs go on for up to 5 minutes first, with the old code and the old bots.json.
   "durable_objects": {
-    "bindings": [{ "name": "FLEET", "class_name": "BotFleet" }]
+    "bindings": [{ "name": "FLEET", "class_name": "BotFleet" }],
+    "code_update_strategy": { "mode": "immediate" }
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BotFleet"] }],
 

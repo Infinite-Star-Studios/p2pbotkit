@@ -27,11 +27,12 @@ refusal are the same.
   the mainnet yes, `stop`, `halt`); `cloudflare/README.md` has the setup.
   A session runs the runner's own trading loop for about 6 minutes; its
   end is a pause, never a stop, and the next session resumes from the
-  store. No call can change what a bot trades: that is your `bots.json`,
-  which `npm run deploy` uploads as the Worker's `BOTS_CONFIG` secret and
-  which is never committed. A running bot whose entry leaves `bots.json`
-  (or whose config there breaks) stops with the config it last ran with,
-  and needs a new start to run again.
+  store. What a bot trades is your `bots.json`, which `npm run deploy`
+  uploads as the Worker's `BOTS_CONFIG` secret and which is never
+  committed; a call can change nothing of it but prices, inside the ranges
+  it gives (below). A running bot whose entry leaves `bots.json` (or whose
+  config there breaks) stops with the config it last ran with, and needs a
+  new start to run again.
 - `cloudflare/`: a session cut off in the middle (a deploy, Cloudflare
   restarting the object) is followed by the next within 30 s, while its
   offers are still listed, where it took 7.5 to 15.5 minutes: an alarm at
@@ -141,10 +142,8 @@ refusal are the same.
   entries, once SOUL has moved more than about half the gap between two of
   their prices, that is the neighbouring one, and a take that waited from
   the run before is accepted at most 0.5% worse than that entry's price
-  now. While the config has an entry that tracks a price, an offer the bot
-  repriced is never taken for an entry with a fixed price, whose takes
-  keep the kit's rule, at that price only (a config without one keeps the
-  kit's own rule, as before).
+  now. An offer the bot repriced is never taken for an entry with a fixed
+  price on the side of SOUL that another entry tracks.
   A source that fails waits longer before its next read, up to an hour;
   one that answers without a price now (a book too thin, a price too old)
   is read again at its pace, and a read made early for a take never makes
@@ -172,6 +171,57 @@ refusal are the same.
   one a read can send (`PriceReader.keySendable`: printable ASCII with no
   space, at most 512 characters; any other is never sent). A config
   without `track` reads no price and behaves as before.
+- The runner: a running bot takes new prices with no restart, for every
+  token. It reads its config file again every few seconds, and a change of
+  `offers`, `bids` or `take` counts at once, on mainnet too, with no dry run
+  and no question in between: until now a file you edited waited for the next
+  start. Any other setting still needs a restart: the bot names it, and takes
+  nothing of such a file. An offer whose entry has another `price` is
+  repriced in place, where that used to cancel it and list it again: it keeps
+  its number, its trades and what is left of it, also with
+  `sizeFromBalances`, and also when the bot is started with a changed config.
+  The change that is better for the bot goes first, so that its two sides
+  never meet; one that comes within the board's 10 seconds (`TOO_SOON`), or
+  gets no answer, leaves the offer listed and is tried again. A take made
+  before a change is accepted at the price its taker saw; one made after it
+  at the old price is held where that is worse for the bot, though the kit's
+  own checks would allow it. A take on an offer that no entry of the config
+  lists any more is held for every bot now, until that offer is cancelled. An
+  offer that tracks SOUL's price is repriced at once when a new fixed price
+  of the bot's other side would meet it, and its takes at a price that meets
+  that side are held. A changed file in which a bid stands at or above the
+  bot's own sell of that token is not taken up. The offers a config no longer
+  lists are now cancelled before anything is listed, not after. An entry with
+  a `price` may name the lowest and the highest price it may get
+  (`priceRange`), which catches a typing error. For a host, `trade()` takes
+  newer configs as `TradeOptions.config` (`ConfigFeed`,
+  `examples/live-prices.ts`). `examples/README.md`, "New prices while the bot
+  runs", has the rules.
+- `cloudflare/`: `POST /bots/<name>/prices` gives a running bot new prices
+  with no deploy: the session that runs reprices its offers in place within
+  seconds, and the sessions after it know the prices. A call can set the
+  price of an entry only inside the `priceRange` that `bots.json` gives it,
+  and none without one, so a control token in the wrong hands moves prices
+  inside those ranges at most. It counts whole or not at all, and is refused
+  for an entry that tracks SOUL's price or follows the reference price, and
+  for a bid at or above the bot's own sell. A given price lasts until a call
+  takes it back or a deploy changes a price of that bot. `status` shows each
+  fixed price, where it comes from and what a call may set it to, and
+  `npm run check-config` shows the ranges, and names the tokens whose sell
+  and bid ranges overlap, and a range that reaches the limit of the bot's
+  other side where no call sets its price (an entry that follows or tracks
+  another price, an order in `take`). `cloudflare/README.md`, "New prices by a
+  call", has the rules.
+- `cloudflare/`: `npm run check-config` and `npm run deploy` refuse a
+  `bots.json` in which a bot's bid has a `price` at or above that of its own
+  sell of the same token.
+- The store: a price set again on an offer joins its price history once, not
+  each time (`patchOffer`). The runner now writes a new price into its
+  records before it asks the board for it.
+- `cloudflare/`: a deploy takes effect in the running object at once
+  (`code_update_strategy` in `wrangler.jsonc`). Cloudflare's default lets the
+  old one go on for up to 5 minutes, with the old code and the old
+  `bots.json`.
 - `cloudflare/`: one reader of SOUL's price per object, shared by all its
   bots and their dry runs, so each source is read once per pace for the
   whole fleet; what it read, its waits after failures and its hour of

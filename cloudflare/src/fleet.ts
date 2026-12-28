@@ -80,9 +80,15 @@
  *   dryRun           what a bot would list and take; sends nothing (a stopped bot only)
  *   start            the preflight, then running (mainnet: only with the start's
  *                    own yes, {"mainnet": true}, and KIT_ALLOW_MAINNET = "1")
+ *   prices           new prices for the entries whose range in bots.json allows them
  *   stop             stopping: cancel the offers, finish the trades, then stopped
  *   halt             stopped at once, its trades left where they are (as two Ctrl-C)
- * No call changes a config: the configs are bots.json, deployed with the Worker.
+ * The configs are bots.json, deployed with the Worker. A call changes nothing
+ * of them but prices, and those only inside the ranges bots.json gives
+ * (prices.ts). Such prices are kept in kv `prices:<name>`: the session that
+ * runs the bot has them at once (its trade() takes them up with no restart),
+ * and so does every session after it, until a call takes them back or a
+ * deploy changes a price of the bot.
  */
 import { NO_API_KEY_TEXT, P2P_CONFIG, SqlBackend, networkProblem, tokenOf, newSignGuards, type HostedKitOptions, type SqlDatabase } from '../../src/index.js';
 import { redact } from '../../src/redact.js';
@@ -94,6 +100,8 @@ import {
   PriceReader, KEYED_SOURCES, SAY_AGAIN_MS,
   type FailKind, type FeedState, type FeedStore, type PriceKeys, type TrackSource
 } from '../../examples/soul-price.js';
+import type { ConfigFeed } from '../../examples/live-prices.js';
+import { givePrices, keptPrices, priceMoves, priceRows, standing, withPrices, PricesRefused, type GivenPrice, type GivenPrices, type PriceRow } from './prices.js';
 
 // ── Timing ───────────────────────────────────────────────────────────────────
 
@@ -331,7 +339,23 @@ class Signals implements SignalSource {
   emit(): void { for (const fn of [...this.#fns]) fn(); }
 }
 
-interface Live { readonly end: AbortController; readonly signals: Signals; readonly startedAt: number }
+/** The way into a running session for a config with new prices: the session's trade() asks here at every turn, and is woken when one comes. */
+class NewerConfig implements ConfigFeed {
+  #newest: HostedBotConfig | null = null;
+  #wake: () => void = () => undefined;
+  give(cfg: HostedBotConfig): void {
+    this.#newest = cfg;
+    this.#wake();
+  }
+  next(): HostedBotConfig | null {
+    const cfg = this.#newest;
+    this.#newest = null;
+    return cfg;
+  }
+  woken(wake: () => void): void { this.#wake = wake; }
+}
+
+interface Live { readonly end: AbortController; readonly signals: Signals; readonly config: NewerConfig; readonly startedAt: number }
 
 /**
  * The note an alarm keeps in the object's storage while it is at work (kv `work`), and removes at its end. An alarm
@@ -459,6 +483,7 @@ export class Fleet {
     this.#t = { ...TIMING, ...(host.timing ?? {}) };
     for (const d of bots.list) this.#defs.set(d.name, d);
     this.#adoptOrphans();
+    this.#adoptPrices();
   }
 
   /**
@@ -485,6 +510,53 @@ export class Fleet {
       } else {
         this.#setState(name, { ...st, mode: 'stopped', since: this.#host.now(), orphan: true, note: `It was ${st.mode}, and ${why}; no config of it is kept, so it cannot stop cleanly: its trades wait in its store. Put its entry back (fixed), deploy, then start it again.` });
       }
+    }
+  }
+
+  // ── Prices given by a call (prices.ts) ───────────────────────────────────
+
+  /** What is kept of the prices calls gave a bot, or null. */
+  #keptPrices(name: string): GivenPrices | null {
+    const v = this.#host.kv.get(`prices:${name}`) as GivenPrices | undefined;
+    return v && Array.isArray(v.given) && Array.isArray(v.own) ? v : null;
+  }
+
+  /** Keep the prices calls gave a bot, with the config they were given for; none: nothing is kept. */
+  #keepPrices(name: string, cfg: HostedBotConfig, given: readonly GivenPrice[]): void {
+    if (given.length > 0) this.#host.kv.put(`prices:${name}`, keptPrices(cfg, given));
+    else this.#host.kv.delete(`prices:${name}`);
+  }
+
+  /** The prices calls gave the bot that count now. (An orphan has none: the config it last ran with holds its prices.) */
+  #given(def: BotDef): GivenPrice[] {
+    return def.cfg && !def.orphan ? standing(this.#keptPrices(def.name), def.cfg).given : [];
+  }
+
+  /** The bot's config as it trades now: bots.json's, with the prices calls gave in their entries. */
+  #configOf(def: Runnable): HostedBotConfig {
+    return withPrices(def.cfg, this.#given(def));
+  }
+
+  /**
+   * The kept prices held against the bots.json deployed now, once per
+   * instance (a deploy makes a new one). Those that count no longer are
+   * forgotten for good, and the bot's lines say so; those of a bot that left
+   * bots.json go with it. While a bot's config cannot be used there is
+   * nothing to hold them against: they wait until it is put right.
+   */
+  #adoptPrices(): void {
+    if (this.#bots.error) return;
+    for (const name of this.#host.kv.keys('prices:').map((k) => k.slice(7))) {
+      const def = this.#bots.list.find((b) => b.name === name);
+      if (def && !def.cfg) continue;
+      const kept = this.#keptPrices(name);
+      if (!def?.cfg || !kept) {
+        this.#host.kv.delete(`prices:${name}`);
+        continue;
+      }
+      const { given, gone } = standing(kept, def.cfg);
+      if (JSON.stringify(kept) !== JSON.stringify(keptPrices(def.cfg, given))) this.#keepPrices(name, def.cfg, given);
+      for (const g of gone) this.#line(name, `[${name}] The price a call gave ${g.entry}, ${g.price}, counts no longer: ${g.why}.${g.botsJson !== null ? ` The price in bots.json counts: ${g.botsJson}.` : ''}`);
     }
   }
 
@@ -786,8 +858,11 @@ export class Fleet {
     // The session's end, on the host's clock (a test's virtual one); its wait is cut short once the session is over.
     const over = new AbortController();
     void this.#host.sleep(Math.max(0, endAt - this.#host.now()), over.signal).then(() => { if (!over.signal.aborted) end.abort(); });
-    const live: Live = { end, signals: new Signals(), startedAt: this.#host.now() };
+    const live: Live = { end, signals: new Signals(), config: new NewerConfig(), startedAt: this.#host.now() };
     this.#live.set(name, live);
+    // The config this session starts with, its prices as they count now. A call that gives new ones from here on reaches
+    // the session itself (live.config).
+    const cfg = this.#configOf(def);
     let kit: FleetKit | null = null;
     let failed: string | null = null;
     try {
@@ -795,19 +870,19 @@ export class Fleet {
       if (missing) throw new Error(missing);
       const st = this.#state(name);
       // The config this session runs with: should the bot leave bots.json, it stops with it (#adoptOrphans).
-      if (!def.orphan) this.#host.kv.put(`cfg:${name}`, def.cfg);
+      if (!def.orphan) this.#host.kv.put(`cfg:${name}`, cfg);
       // sizeFromBalances: the time of the last look is kept here. Without the option nothing is kept, so that turning
       // it on looks at once. (An orphan only stops; a config the object kept before this option has no such key.)
-      const sizing = !def.orphan && def.cfg.sizeFromBalances === true;
+      const sizing = !def.orphan && cfg.sizeFromBalances === true;
       if (!sizing) this.#unsized(name);
       // An entry that tracks SOUL's price: the fleet's one reader (each source is read once per its pace for every bot),
       // and the state each price step leaves, for status. A bot that tracks nothing keeps no such state.
-      const tracks = tracksPrice(def.cfg);
+      const tracks = tracksPrice(cfg);
       const tracking = tracks && !def.orphan;
       if (!tracking) this.#untracked(name);
       kit = await this.#host.makeKit(this.#kitOptions(def, { mainnet: st.mainnet === true, log: this.#kitLog(name) }));
-      const code = await trade(kit, def.cfg, {
-        say, usdc: usdcOf(def.cfg), now: () => this.#host.now(), sleep: (ms, signal) => this.#host.sleep(ms, signal), signals: live.signals,
+      const code = await trade(kit, cfg, {
+        say, usdc: usdcOf(cfg), now: () => this.#host.now(), sleep: (ms, signal) => this.#host.sleep(ms, signal), signals: live.signals, config: live.config,
         ...(tracks ? { prices: this.#prices() } : {}),
         // The mode is read as trade() starts: a stop asked while the kit was being built is not lost.
         session: {
@@ -1033,6 +1108,8 @@ export class Fleet {
     const bots = [...this.#defs.values()].map((d) => {
       const st = this.#state(d.name);
       const snap = this.#snaps.get(d.name);
+      const given = this.#given(d);
+      const cfg = d.cfg ? withPrices(d.cfg, given) : null;
       return {
         name: d.name,
         network: d.cfg?.network ?? null,
@@ -1045,7 +1122,9 @@ export class Fleet {
         configError: d.error,
         secrets: this.#secretsProblem(d) ?? 'set',
         // With sizeFromBalances an entry's total is the most it lists, not what is listed.
-        offers: d.cfg ? d.cfg.offers.map((w) => `${d.cfg!.sizeFromBalances === true ? 'at most ' : ''}${describeOffer(w, usdcOf(d.cfg!))}`) : [],
+        offers: cfg ? cfg.offers.map((w) => `${cfg.sizeFromBalances === true ? 'at most ' : ''}${describeOffer(w, usdcOf(cfg))}`) : [],
+        // Each fixed price as it counts now: bots.json's, or one a call gave.
+        ...(d.cfg && !d.orphan && d.cfg.offers.some((w) => w.price !== undefined) ? { prices: this.#pricesOf(d.cfg, given) } : {}),
         // The next look is named only for a bot that runs: a stopped one has no session, and a start looks at once.
         ...(d.cfg?.sizeFromBalances === true && !d.orphan ? { sizing: { ...this.#sizing(d.name, d.cfg), ...(st.mode === 'running' ? {} : { nextLookAt: null }) } } : {}),
         // An entry that tracks SOUL's price: its sources as the fleet's feed keeps them, and its last price step.
@@ -1063,6 +1142,57 @@ export class Fleet {
       kitAllowMainnet: this.#host.env.KIT_ALLOW_MAINNET === '1',
       bots
     });
+  }
+
+  /** A bot's fixed prices, for status and a call's answer. */
+  #pricesOf(cfg: HostedBotConfig, given: readonly GivenPrice[]): { usdc: string; entries: PriceRow[] } {
+    return { usdc: usdcOf(cfg), entries: priceRows(cfg, given) };
+  }
+
+  /** The prices calls gave a bot, in one line for its dry run and its start; null: none. */
+  #givenWords(cfg: HostedBotConfig, given: readonly GivenPrice[]): string | null {
+    const rows = priceRows(cfg, given).filter((r) => r.from === 'call');
+    return rows.length > 0 ? `Prices given by a call count: ${rows.map((r) => `${r.entry} at ${r.price} ${usdcOf(cfg)} (bots.json: ${r.botsJson}, given ${r.at})`).join('; ')}.` : null;
+  }
+
+  /**
+   * New prices for a bot's entries, each inside the range bots.json gives it
+   * (prices.ts): kept, and in the hands of the session that runs the bot
+   * before this answers. The session reprices its offers within seconds, and
+   * a take made before that is still served at the price its taker saw.
+   */
+  prices(name: string, body: unknown): Reply {
+    const u = this.#usable(name, { fromBotsJson: true });
+    if ('reply' in u) return u.reply;
+    const def = u.def;
+    const before = this.#given(def);
+    let given: GivenPrice[];
+    try {
+      given = givePrices(body, def.cfg, before, this.#host.now());
+    } catch (e) {
+      if (!(e instanceof PricesRefused)) throw e;
+      const error = `${e.message} No price was changed.`;
+      // One that bots.json does not allow is said in the bot's lines too: it may not have been its owner's call.
+      if (e.status === 409) this.#line(name, `[${name}] A call for new prices was refused: ${error}`);
+      return reply(e.status, { name, error });
+    }
+    this.#keepPrices(name, def.cfg, given);
+    const { mode } = this.#state(name);
+    const live = this.#live.get(name);
+    const moves = priceMoves(def.cfg, before, given);
+    if (moves.length > 0) {
+      this.#line(name, `[${name}] New prices by a call: ${moves.join(', ')} ${usdcOf(def.cfg)}.`);
+      if (live) {
+        const cfg = withPrices(def.cfg, given);
+        this.#host.kv.put(`cfg:${name}`, cfg);
+        live.config.give(cfg);
+      }
+    }
+    const note = moves.length === 0 ? 'These prices count already: nothing changed.'
+      : mode !== 'running' ? `It ${mode === 'stopping' ? 'is stopping' : 'is stopped'}: they count from its next start.`
+        : live ? `Its session has them now and reprices its offers within seconds (at most once every 10 s for one offer): GET /bots/${name}/logs says each.`
+          : 'Its next session starts with them.';
+    return reply(200, { name, mode, prices: this.#pricesOf(def.cfg, given), note });
   }
 
   logs(name: string, n = 200): Reply {
@@ -1099,14 +1229,18 @@ export class Fleet {
     const say = (l: string) => { lines.push(`[${name}] ${redact(l, 2000)}`); this.#line(name, `[${name}] dry run: ${l}`); };
     const kitLog = (l: string) => { lines.push(redact(l, 2000)); this.#line(name, `dry run: ${l}`); };
     const guard = readOnlyTransports(def.cfg.network, this.#fetches(), { pha: def.cfg.phaRpc, base: def.cfg.baseRpc });
+    const given = this.#given(def);
+    const cfg = withPrices(def.cfg, given);
     try {
-      const code = await this.#withKit(def, { mainnet: def.cfg.network === 'mainnet', internals: guard.internals, log: kitLog }, async (kit) => {
+      const code = await this.#withKit(def, { mainnet: cfg.network === 'mainnet', internals: guard.internals, log: kitLog }, async (kit) => {
         const report = await kit.preflight();
-        const blocking = printPreflight(report, def.cfg, say);
+        const blocking = printPreflight(report, cfg, say);
+        const words = this.#givenWords(def.cfg, given);
+        if (words !== null) say(words);
         // An entry that tracks SOUL's price: one look through the fleet's own reader (GETs of the price sources only). It
         // reads the sources that are due, from here, and shows the others as the feed keeps them, with their times; the
         // first session after a start reads none again early.
-        return dryRunRest(kit, def.cfg, { say, usdc: usdcOf(def.cfg), blocking, refused: guard.refused, host: HOST_NAME, now: () => this.#host.now(), ...(tracksPrice(def.cfg) ? { prices: this.#prices() } : {}) });
+        return dryRunRest(kit, cfg, { say, usdc: usdcOf(cfg), blocking, refused: guard.refused, host: HOST_NAME, now: () => this.#host.now(), ...(tracksPrice(cfg) ? { prices: this.#prices() } : {}) });
       });
       return reply(200, { name, wouldStart: code === 0, lines });
     } catch (e) {
@@ -1166,6 +1300,8 @@ export class Fleet {
     this.#setState(name, { mode: 'running', since: this.#host.now(), ...(yes ? { mainnet: true } : {}) });
     // A start looks at the balances at once, as a start on a machine does: whatever happened while it was stopped.
     this.#unsized(name);
+    const words = this.#givenWords(cfg, this.#given(def));
+    if (words !== null) say(words);
     say(`Started${yes ? ' on mainnet' : ''}: its sessions run it from now on, each about ${Math.round(this.#t.sessionMs / 60_000)} minutes, one after the other.`);
     await this.#schedule();
     return reply(200, { name, mode: 'running', lines });

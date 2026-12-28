@@ -68,6 +68,7 @@ export class BotFleet extends DurableObject<Env> {
   logs(name: string, n?: number): Reply { return this.#fleet.logs(name, n); }
   dryRun(name: string): Promise<Reply> { return this.#fleet.dryRun(name); }
   start(name: string, mainnet: boolean): Promise<Reply> { return this.#fleet.start(name, { mainnet }); }
+  prices(name: string, body: unknown): Reply { return this.#fleet.prices(name, body); }
   stop(name: string): Promise<Reply> { return this.#fleet.stop(name); }
   halt(name: string): Promise<Reply> { return this.#fleet.halt(name); }
   wake(): Promise<void> { return this.#fleet.wake(); }

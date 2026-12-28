@@ -59,6 +59,7 @@ import {
   type BotKit, type BotOffer, type HostedBotConfig, type TrackedStatus, type TrackedPrice
 } from '../examples/seller-bot.js';
 import { PriceReader, type TrackSource, type FeedState, type PriceKeys } from '../examples/soul-price.js';
+import type { ConfigFeed } from '../examples/live-prices.js';
 
 // ── No real network ──────────────────────────────────────────────────────────
 
@@ -253,6 +254,8 @@ class TrackKit {
   failing = new Set<string>();
   /** Offers the board has closed: a reprice of one is answered CLOSED (after the kit wrote its record, as the kit does). */
   closed = new Set<number>();
+  /** Offers whose reprice the board does not take now (UNAVAILABLE), whatever it answers of the others. */
+  stuck = new Set<number>();
   /** While set, the store's list of the offers waits for it: a test holds a step in its store read. `listings` counts the calls. */
   listGate: Promise<void> | null = null;
   listings = 0;
@@ -277,6 +280,12 @@ class TrackKit {
     return this.offers.filter((o) => o.closedAt == null);
   }
 
+  /** As the store's patchOffer: a price joins the history, unless it is the last one there already. */
+  #record(o: LocalOffer, price: string): void {
+    o.price = price;
+    if (o.priceHistory.at(-1)?.price !== price) o.priceHistory = [...o.priceHistory, { price, at: this.clock() }];
+  }
+
   readonly board = {
     api: 'https://apiops.saturnx.cc',
     offers: async (q: { symbol?: string } = {}, o: unknown = {}): Promise<Offer[]> => {
@@ -291,7 +300,7 @@ class TrackKit {
       this.#call('heartbeat', id);
       const o = this.offers.find((x) => x.id === id);
       if (!o || o.closedAt != null) throw new BoardError('CLOSED', 409, false);
-      const offer = { id, status: 'open', remaining: o.tazTotal, follow: null } as unknown as Offer;
+      const offer = { id, status: 'open', price: this.boardPrice.get(id) ?? o.price, remaining: o.tazTotal, follow: null } as unknown as Offer;
       return { offer, trades: (this.takes.get(id) ?? []) as unknown as Trade[], waited: false };
     }
   };
@@ -303,6 +312,13 @@ class TrackKit {
       return this.offers.map((o) => ({ ...o, priceHistory: [...o.priceHistory] }));
     },
     listTrades: async () => this.trades.map((t) => ({ ...t })),
+    /** A new price in the record alone: the board goes on listing the one it had. */
+    patchOffer: async (id: number, patch: { price?: string }): Promise<LocalOffer> => {
+      const o = this.offers.find((x) => x.id === id)!;
+      if (!this.boardPrice.has(id)) this.boardPrice.set(id, o.price);
+      this.#record(o, patch.price!);
+      return { ...o, priceHistory: [...o.priceHistory] };
+    },
     listPending: async () => this.pending.map((p) => ({ ...p })) as unknown as PendingCreate[]
   };
 
@@ -356,10 +372,9 @@ class TrackKit {
     const p7 = offerCheck('devnet', { symbol: o.symbol, tazTotal: o.tazTotal, tazMin: o.tazMin, tazMax: o.tazMax, price });
     if (p7) throw new SafetyError(p7.code, p7.text);
     const before = this.boardPrice.get(id) ?? o.price;
-    o.price = price.toString();
-    o.priceHistory = [...o.priceHistory, { price: o.price, at: this.clock() }];
+    this.#record(o, price.toString());
     if (this.closed.has(id)) throw new BoardError('CLOSED', 409, false);
-    if (this.failing.has('repriceOffer')) {
+    if (this.failing.has('repriceOffer') || this.stuck.has(id)) {
       this.boardPrice.set(id, before);
       throw new BoardError('UNAVAILABLE', 503, true);
     }
@@ -420,7 +435,7 @@ interface Run { vt: VTime; kit: TrackKit; feed: Feed; reader: PriceReader; out: 
  * `now`: the clock the run, the kit, the sources and the reader read (the virtual clock by default; the naps always
  * run on it, so a test can step the machine's clock apart from them).
  */
-function start(cfg: HostedBotConfig, o: { at?: Partial<Record<TrackSource, Answer | string>>; vt?: VTime; now?: () => number; kit?: TrackKit; feed?: Feed; reader?: PriceReader; stopping?: boolean; sized?: { load(): number | null; save(at: number): void } } = {}): Run {
+function start(cfg: HostedBotConfig, o: { at?: Partial<Record<TrackSource, Answer | string>>; vt?: VTime; now?: () => number; kit?: TrackKit; feed?: Feed; reader?: PriceReader; stopping?: boolean; sized?: { load(): number | null; save(at: number): void }; config?: ConfigFeed } = {}): Run {
   const vt = o.vt ?? new VTime();
   const now = o.now ?? vt.now;
   const kit = o.kit ?? new TrackKit(now);
@@ -432,7 +447,7 @@ function start(cfg: HostedBotConfig, o: { at?: Partial<Record<TrackSource, Answe
   const tracked: TrackedStatus[] = [];
   const signals = new EventEmitter();
   const p = trade(kit as unknown as BotKit, cfg, {
-    say: out.out, usdc: 'mUSDC', now, sleep: vt.sleep, signals, prices: reader,
+    say: out.out, usdc: 'mUSDC', now, sleep: vt.sleep, signals, prices: reader, ...(o.config ? { config: o.config } : {}),
     session: { until: end.signal, tracked: { save: (s) => { tracked.push(s); } }, ...(o.stopping ? { stopping: true } : {}), ...(o.sized ? { sized: o.sized } : {}) }
   });
   return { vt, kit, feed, reader, out, end, p, tracked, signals };
@@ -969,7 +984,9 @@ describe('track: restarts, long price histories and sizeFromBalances', () => {
     feed.set({ kucoin: '0.0028772' });
     await until(vt, () => kit.count('repriceOffer') >= 1, 'repriced');
     assert.deepEqual(kit.args('repriceOffer'), [{ id: 1, price: '0.00279' }]);
+    await walk(vt, 130_000);
     assert.equal(kit.count('cancelOffer'), 0, 'repriced in place, not listed again');
+    assert.equal(kit.count('heartbeat'), 0, 'its size stays as its price rises: no look at it for that');
     // No price: pulled; no look is held back for it; listed again in the step its price comes back.
     feed.set({ kucoin: 'none' });
     await until(vt, () => kit.count('cancelOffer') >= 1, 'pulled');
@@ -1143,7 +1160,7 @@ describe('track: offers no entry lists, and the guard by the offer\'s terms', ()
     await stop(r);
   });
 
-  test('a fixed entry whose price changed in the config, beside a tracked entry: its old offer is cancelled before run(), and a take on it is held; a take on the offer the entry lists now keeps the kit\'s own rule', async () => {
+  test('a fixed entry whose price changed in the config, beside an entry that tracks a price: its offer waits for its new price and is repriced in place; a take made before that is served at its price, one made after is not', async () => {
     const vt = new VTime();
     const kit = new TrackKit(vt.now);
     const old = await keptOffer(kit, { symbol: 'TAZ', total: '30', min: '1', max: '5', price: '1.08' });
@@ -1152,16 +1169,27 @@ describe('track: offers no entry lists, and the guard by the offer\'s terms', ()
     feed.hold = new Promise<void>((done) => { release = done; });
     const r = start(hosted({ offers: [{ symbol: 'TAZ', total: '30', min: '1', max: '5', price: '1.20' }, SELL] }), { vt, kit, feed });
     await settleUntil(() => kit.count('run') === 1, 'run()');
-    assert.deepEqual(kit.calls.map((c) => c.fn), ['cancelOffer', 'run']);
-    assert.equal(await accept(r, takeOf(1, old, '1.08'), old), false, 'at 1.08, a price the config no longer has');
-    assert.ok(r.out.lines.includes(`Take #1 on offer #1 waits: ${NO_ENTRY}.`), r.out.lines.join('\n'));
+    assert.deepEqual(kit.calls.map((c) => c.fn), ['run'], 'not cancelled: it is the entry\'s offer but for its price');
+    const s = (ms: number) => Math.floor(ms / 1000);
+    const made = (id: number, price: string, at: number) => ({ ...takeOf(id, old, price), createdAt: s(at) }) as Trade;
+    assert.equal(await accept(r, made(1, '1.08', vt.now()), kit.offers[0]!), true, 'the board still lists it at 1.08: the price the taker saw is kept to');
+    assert.equal(await accept(r, made(2, '1.07', vt.now()), kit.offers[0]!), false, 'a price it never had');
+    assert.ok(r.out.lines.includes('Take #2 on offer #1 waits: its price 1.07 mUSDC is not the entry\'s price 1.20 mUSDC.'), r.out.lines.join('\n'));
     feed.hold = null;
     release();
-    await until(vt, () => kit.count('postOffer') >= 2, 'both entries listed');
+    await until(vt, () => kit.count('repriceOffer') >= 1 && kit.count('postOffer') >= 1, 'the new price, and the tracked entry listed');
+    assert.deepEqual(kit.args('repriceOffer'), [{ id: old.id, price: '1.20' }]);
+    assert.deepEqual((kit.args('postOffer') as OfferInput[]).map((o) => o.symbol), ['SOUL']);
+    assert.equal(kit.count('cancelOffer'), 0, r.out.lines.join('\n'));
+    assert.ok(r.out.lines.includes('Offer #1 repriced from 1.08 to 1.2 mUSDC.'), r.out.lines.join('\n'));
     const taz = kit.open().find((o) => o.symbol === 'TAZ')!;
+    const at = taz.priceHistory.at(-1)!.at;
     assert.equal(taz.price, usdcToRaw('1.20').toString());
-    const answer = accept(r, takeOf(2, taz, '1.20'), taz);
-    assert.equal(await answer, true, 'an entry without track: the kit\'s own rule, whatever SOUL\'s price');
+    assert.equal(await accept(r, made(3, '1.20', at + 5_000), taz), true, 'an entry without track: the kit\'s own rule, whatever SOUL\'s price');
+    assert.equal(await accept(r, made(4, '1.08', at - 5_000), taz), true, 'made just before the change');
+    await walk(vt, 120_000);
+    assert.equal(await accept(r, made(5, '1.08', at + 60_000), taz), false, 'made after it: 1.08 is a price the offer had, and no more than that');
+    assert.ok(r.out.lines.some((l) => l.startsWith('Take #5 on offer #1 waits: its price 1.08 mUSDC is one the offer had before, which the bot replaced at ')), r.out.lines.join('\n'));
     await stop(r);
   });
 
@@ -2147,6 +2175,222 @@ describe('track: a stop\'s status, the dry run\'s sources and lines, a price hel
 });
 
 // ── 7. Configs without `track` ───────────────────────────────────────────────
+
+describe('track: a config that changes while the bot runs', () => {
+  /** A feed the test hands newer configs to: the run takes each at once. */
+  function liveFeed(vt: VTime) {
+    let next: HostedBotConfig | null = null;
+    let wake: () => void = () => assert.fail('the run has not asked to be woken');
+    const config: ConfigFeed = { woken: (w) => { wake = w; }, next: () => { const c = next; next = null; return c; } };
+    return { config, give: async (c: HostedBotConfig) => { next = c; wake(); await vt.advance(0); } };
+  }
+  const TAZ = { symbol: 'TAZ', total: '30', min: '1', max: '5', price: '1.08' };
+  const sends = (kit: TrackKit, from = 0) => kit.calls.slice(from).filter((c) => ['postOffer', 'cancelOffer', 'repriceOffer'].includes(c.fn))
+    .map((c) => `${c.fn} ${c.fn === 'cancelOffer' ? String(c.arg) : `${(c.arg as { id?: number }).id ?? (c.arg as OfferInput).symbol} ${(c.arg as { price: string }).price}`}`);
+
+  test('another margin: the tracked offer is repriced by the price step, never cancelled; a fixed entry beside it gets its new price in the same turn, and each take keeps its own rule', async () => {
+    const vt = new VTime();
+    const live = liveFeed(vt);
+    const r = start(hosted({ offers: [SELL, TAZ] }), { vt, at: { kucoin: '0.00286' }, config: live.config });
+    await until(vt, () => r.kit.count('postOffer') >= 2, 'both listed');
+    await walk(vt, 30_000);
+    const n = r.kit.calls.length;
+    await live.give(hosted({ offers: [sellRung(6), { ...TAZ, price: '1.12' }] }));
+    await walk(vt, 2_000);
+    // 0.00286 x 1.06 = 0.0030316, rounded up.
+    assert.deepEqual(sends(r.kit, n), ['repriceOffer 1 0.003032', 'repriceOffer 2 1.12'], r.out.lines.join('\n'));
+    assert.ok(r.out.lines.includes('Offer #1 repriced from 0.002975 to 0.003032 mUSDC (SOUL at 0.00286 USD on kucoin, +6%).'), r.out.lines.join('\n'));
+    assert.ok(r.out.lines.includes('Offer #2 repriced from 1.08 to 1.12 mUSDC.'), r.out.lines.join('\n'));
+    // The tracked offer's take: by the market's price, as ever, whenever it was made. The fixed one's: by when it was made.
+    const changed = recordOf(r, 2).priceHistory.at(-1)!.at;
+    const made = (id: number, offer: number, price: string, at: number) => ({ ...takeOf(id, recordOf(r, offer), price), createdAt: Math.floor(at / 1000) }) as Trade;
+    assert.ok((await askEvery(r, made(1, 1, '0.002975', changed - 10_000), () => recordOf(r, 1), 20_000)).every((yes) => !yes), 'under the tracked price now');
+    assert.ok(r.out.lines.includes('Take #1 on offer #1 waits: its price 0.002975 mUSDC is more than 0.5% under the offer\'s price now.'), r.out.lines.join('\n'));
+    assert.equal(await accept(r, made(2, 2, '1.08', changed - 10_000), recordOf(r, 2)), true);
+    assert.equal(await accept(r, made(3, 2, '1.08', changed + 60_000), recordOf(r, 2)), false);
+    assert.deepEqual((await askEvery(r, made(4, 1, '0.003032', vt.now()), () => recordOf(r, 1), 30_000)).at(-1), true, 'at the tracked price now');
+    await stop(r);
+  });
+
+  test('entries that change places, come and go: each tracked offer stays its entry\'s, one whose entry is gone is cancelled and its takes held, and one that comes is listed at its price now', async () => {
+    const vt = new VTime();
+    const live = liveFeed(vt);
+    const r = start(hosted({ offers: [sellRung(4), sellRung(8)] }), { vt, at: { kucoin: '0.00286' }, config: live.config });
+    await until(vt, () => r.kit.count('postOffer') >= 2, 'both listed');
+    await walk(vt, 30_000);
+    let n = r.kit.calls.length;
+    // The same two rungs, the other way round: nothing to do.
+    await live.give(hosted({ offers: [sellRung(8), sellRung(4)] }));
+    await walk(vt, 90_000);
+    assert.deepEqual(sends(r.kit, n), [], r.out.lines.join('\n'));
+    // The 4% rung goes, and a bid comes.
+    n = r.kit.calls.length;
+    await live.give(hosted({ offers: [sellRung(8)], bids: [BID] }));
+    await walk(vt, 2_000);
+    assert.deepEqual(sends(r.kit, n), ['cancelOffer 1', 'postOffer SOUL 0.002774']);
+    assert.equal(await accept(r, takeOf(9, recordOf(r, 1), '0.002975'), recordOf(r, 1)), false, 'a take that waited on the offer that went');
+    // Without any tracked entry: the run goes on, with the fixed one, and reads no source for it.
+    n = r.kit.calls.length;
+    const reads = r.feed.calls.length;
+    await live.give(hosted({ offers: [TAZ] }));
+    await walk(vt, 180_000);
+    assert.deepEqual(sends(r.kit, n), ['cancelOffer 2', 'cancelOffer 3', 'postOffer TAZ 1.08']);
+    assert.equal(r.feed.calls.length, reads);
+    // And back: listed at its price now.
+    n = r.kit.calls.length;
+    r.feed.set({ kucoin: '0.0029' });
+    await live.give(hosted({ offers: [TAZ, SELL] }));
+    await walk(vt, 2_000);
+    assert.deepEqual(sends(r.kit, n), ['postOffer SOUL 0.003016']);
+    await stop(r);
+  });
+
+  test('an entry that tracked a price gets a fixed one: its offer is repriced in place, and a take at a tracked price from before is accepted only when it was made before', async () => {
+    const vt = new VTime();
+    const live = liveFeed(vt);
+    const r = start(hosted({ offers: [SELL] }), { vt, at: { kucoin: '0.00286' }, config: live.config });
+    await until(vt, () => r.kit.count('postOffer') >= 1, 'listed');
+    await walk(vt, 30_000);
+    const n = r.kit.calls.length;
+    await live.give(hosted({ offers: [{ ...FIXED_30, price: '0.0032' }] }));
+    await walk(vt, 2_000);
+    assert.deepEqual(sends(r.kit, n), ['repriceOffer 1 0.0032'], r.out.lines.join('\n'));
+    const changed = recordOf(r, 1).priceHistory.at(-1)!.at;
+    const made = (id: number, price: string, at: number) => ({ ...takeOf(id, recordOf(r, 1), price), createdAt: Math.floor(at / 1000) }) as Trade;
+    assert.equal(await accept(r, made(1, '0.002975', changed - 5_000), recordOf(r, 1)), true);
+    assert.equal(await accept(r, made(2, '0.002975', changed + 60_000), recordOf(r, 1)), false);
+    assert.equal(await accept(r, made(3, '0.0032', changed + 60_000), recordOf(r, 1)), true);
+    await stop(r);
+  });
+
+  test('a fixed SOUL sell raised while a tracked bid rises to its old price: the bid waits until the board has the sell\'s new price, so the two never meet there', async () => {
+    const fixed = (price: string) => ({ ...FIXED_30, price });
+    const BID_1 = { ...BID, track: { ...BID.track, marginPct: 1, limitPrice: '0.0040' } };
+    for (const list of ['read', 'not read'] as const) {
+      const vt = new VTime();
+      const live = liveFeed(vt);
+      const r = start(hosted({ offers: [fixed('0.00290')], bids: [BID_1] }), { vt, at: { kucoin: '0.00286' }, config: live.config });
+      await until(vt, () => r.kit.count('postOffer') >= 2, 'both listed');
+      await walk(vt, 75_000);
+      const onBoard = (id: number) => BigInt(r.kit.boardPrice.get(id) ?? r.kit.offers[id - 1]!.price);
+      assert.deepEqual([onBoard(1), onBoard(2)], [2900n, 2831n]);
+      // SOUL rises 3.5%, and the owner raises the sell with it: the bid's price now is over the sell's old one, and under its new one.
+      r.kit.stuck.add(1);
+      if (list === 'not read') r.kit.failing.add('offers');
+      const n = r.kit.calls.length;
+      r.feed.set({ kucoin: '0.00296' });
+      await live.give(hosted({ offers: [fixed('0.00300')], bids: [BID_1] }));
+      for (let s = 0; s < 200; s++) {
+        await walk(vt, 1_000);
+        assert.ok(onBoard(2) < onBoard(1), `the board's list ${list}, ${s} s: the bid at ${onBoard(2)}, the sell at ${onBoard(1)}`);
+      }
+      assert.equal(onBoard(2), 2831n);
+      const waits = 'Offer #2 is not repriced to 0.00293 mUSDC yet: on the board it could meet this bot\'s own offer #1. The bot looks again at its next price step.';
+      assert.equal(r.out.lines.filter((l) => l === waits).length, 1, r.out.lines.join('\n'));
+      r.kit.stuck.clear();
+      r.kit.failing.clear();
+      await until(vt, () => onBoard(2) === 2930n, 'the bid at its price now', { stepMs: 1_000 });
+      assert.equal(onBoard(1), 3000n);
+      assert.deepEqual(sends(r.kit, n).slice(-2), ['repriceOffer 1 0.00300', 'repriceOffer 2 0.00293'], 'the sell first');
+      await stop(r);
+    }
+  });
+
+  test('a fixed SOUL price that comes to stand at or past a tracked offer of the other side, which would not move 0.5% by itself: that offer is repriced in the same turn, first; until it is, no take on it is accepted; the dry run says the same', async () => {
+    const fixed = (price: string) => ({ ...FIXED_30, price });
+    const tight = (e: typeof SELL, limitPrice: string) => ({ ...e, track: { ...e.track, marginPct: 1, limitPrice } });
+    const BID_1 = tight(BID, '0.0040'), SELL_1 = tight(SELL, '0.0020');
+    for (const c of [
+      { first: { offers: [fixed('0.00290')], bids: [BID_1] }, then: { offers: [fixed('0.002825')], bids: [BID_1] }, kucoin: '0.00285', fixed: 1, tracked: 2, listed: '0.002831', moves: ['repriceOffer 2 0.002821', 'repriceOffer 1 0.002825'], other: 'sell' },
+      { first: { offers: [SELL_1], bids: [fixed('0.00280')] }, then: { offers: [SELL_1], bids: [fixed('0.002895')] }, kucoin: '0.00287', fixed: 2, tracked: 1, listed: '0.002889', moves: ['repriceOffer 1 0.002899', 'repriceOffer 2 0.002895'], other: 'bid' }
+    ]) {
+      for (const fails of [false, true]) {
+        const vt = new VTime();
+        const live = liveFeed(vt);
+        const r = start(hosted(c.first), { vt, at: { kucoin: '0.00286' }, config: live.config });
+        await until(vt, () => r.kit.count('postOffer') >= 2, 'both listed');
+        await walk(vt, 75_000);
+        const onBoard = (id: number) => BigInt(r.kit.boardPrice.get(id) ?? r.kit.offers[id - 1]!.price);
+        assert.equal(onBoard(c.tracked), usdcToRaw(c.listed));
+        // SOUL moves a little, by less than what moves the tracked offer; the bot has read that before the change.
+        const mark = triedAt(r, 'kucoin');
+        r.feed.set({ kucoin: c.kucoin });
+        await readSince(r, ['kucoin'], mark);
+        await walk(vt, 5_000);
+        const n = r.kit.calls.length;
+        assert.equal(onBoard(c.tracked), usdcToRaw(c.listed), 'within 0.5%: not repriced for that');
+        if (fails) r.kit.stuck.add(c.tracked);
+        await live.give(hosted(c.then));
+        if (!fails) {
+          await walk(vt, 2_000);
+          assert.deepEqual(sends(r.kit, n), c.moves, r.out.lines.join('\n'));
+        } else {
+          const asked = await askEvery(r, takeOf(5, recordOf(r, c.tracked), c.listed), () => recordOf(r, c.tracked), 110_000);
+          assert.ok(asked.every((yes) => !yes), r.out.lines.join('\n'));
+          const why = `Take #5 on offer #${c.tracked} waits: its price ${c.listed} mUSDC would meet this bot's own SOUL ${c.other}.`;
+          assert.ok(r.out.lines.includes(why), r.out.lines.join('\n'));
+          r.kit.stuck.clear();
+          await until(vt, () => r.kit.boardPrice.size === 0, 'both at their prices', { stepMs: 1_000 });
+        }
+        assert.ok(onBoard(c.tracked) !== usdcToRaw(c.listed));
+        await stop(r);
+      }
+      // The dry run of the stopped bot, with the new price in its config.
+      const vt = new VTime();
+      const kit = new TrackKit(vt.now);
+      for (const [side, list] of [['sell', c.first.offers], ['buy', c.first.bids]] as const) {
+        const w = list[0]!;
+        await keptOffer(kit, { side, price: 'price' in w ? w.price : c.listed });
+      }
+      const out = sink();
+      const reader = new PriceReader({ fetch: new Feed(vt.now).set({ kucoin: c.kucoin }).fetch, now: vt.now });
+      await dryRunRest(kit as unknown as BotKit, hosted(c.then), { say: out.out, usdc: 'mUSDC', blocking: [], refused: () => ({ boardWrites: 0, chainSends: 0 }), prices: reader });
+      assert.ok(out.lines.includes(`Would reprice offer #${c.tracked} from ${c.listed} to ${c.moves[0]!.split(' ').at(-1)} mUSDC.`), out.lines.join('\n'));
+    }
+  });
+
+  test('a start with another price for a fixed entry, while the price sources do not answer yet: run() starts first, and no take made from then on at the old price is accepted where that is worse for the bot', async () => {
+    for (const [price, late] of [['1.20', false], ['1.00', true]] as const) {
+      const vt = new VTime();
+      const kit = new TrackKit(vt.now);
+      const old = await keptOffer(kit, { symbol: 'TAZ', total: '30', min: '1', max: '5', price: '1.08' });
+      // Three hours later, with a new price in the config: the board still lists the old one until it is told.
+      await vt.advance(3 * 3600_000);
+      const feed = new Feed(vt.now).set({ kucoin: '0.00286' });
+      let release!: () => void;
+      feed.hold = new Promise<void>((done) => { release = done; });
+      const began = vt.now();
+      const r = start(hosted({ offers: [{ ...TAZ, price }, SELL] }), { vt, kit, feed });
+      await settleUntil(() => kit.count('run') === 1, 'run()');
+      const made = (id: number, s: number) => ({ ...takeOf(id, old, '1.08'), createdAt: Math.floor(began / 1000) + s }) as Trade;
+      for (const s of [1, 5]) {
+        await walk(vt, began + s * 1000 - vt.now());
+        assert.equal(await accept(r, made(s, s), recordOf(r, 1)), late, `at ${price}, made ${s} s after the start`);
+      }
+      assert.equal(await accept(r, made(9, -3), recordOf(r, 1)), true, 'made before the start');
+      assert.equal(kit.boardPrice.get(1), '1080000', 'the board is not told yet');
+      feed.hold = null;
+      release();
+      await until(vt, () => kit.boardPrice.size === 0, 'the new price on the board');
+      assert.deepEqual(sends(kit), [`repriceOffer 1 ${price}`, 'postOffer SOUL 0.002975']);
+      await stop(r);
+    }
+  });
+
+  test('a run that started without an entry that tracks a price takes over no config that has one: it goes on with its own', async () => {
+    const vt = new VTime();
+    const live = liveFeed(vt);
+    const r = start(hosted({ offers: [TAZ] }), { vt, config: live.config });
+    await until(vt, () => r.kit.count('run') >= 1, 'run()');
+    await live.give(hosted({ offers: [{ ...TAZ, price: '1.20' }, SELL] }));
+    await walk(vt, 120_000);
+    assert.deepEqual(sends(r.kit), ['postOffer TAZ 1.08']);
+    await live.give(hosted({ offers: [{ ...TAZ, price: '1.20' }] }));
+    await walk(vt, 2_000);
+    assert.deepEqual(sends(r.kit), ['postOffer TAZ 1.08', 'repriceOffer 1 1.20']);
+    await stop(r);
+  });
+});
 
 describe('track: a config without it runs as before', () => {
   test('no price is read, the offers come before run(), the board\'s list is never asked, and the accept rule is the kit\'s own (an answer at once)', async () => {

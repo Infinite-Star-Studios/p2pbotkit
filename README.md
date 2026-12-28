@@ -142,6 +142,10 @@ offers listed: sell offers, buy offers, or both.
    (the dry run, then your yes), and the bot finishes them.
 7. **Watch.** Open https://ops.saturnx.cc/p2p, with mainnet picked in the
    Network menu at the top of the page.
+8. **New prices** need no restart: the running bot takes up what you save in
+   `market.mainnet.json` within seconds, for every token. There is no dry run
+   and no question then, so read `examples/README.md`, "New prices while the
+   bot runs", before the first time.
 
 With no terminal on its input (a service, cron, or `</dev/null`) nothing can
 be asked: `sh start.sh mainnet` then starts the bot only with

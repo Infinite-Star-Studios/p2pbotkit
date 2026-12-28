@@ -77,6 +77,13 @@ token does not stop a bot that does not trade it). Then:
 | Takes on its offers | accepted at once when their checks pass (`acceptAfterS: 0`) | the same |
 | Its claim | claims its USDC itself; its secret never goes to the board (`claimMode: "self"`) | claims the tokens itself when Saturn's keeper has not within 60 s (`claimWatchS: null`, the devnet default) |
 
+For now the board lets only an offer of C follow the reference price. It
+refuses the seller's RA offer (`FOLLOW_PAUSED`, reason `no_line`); the bot
+says so, tries again every minute, and trades TAZ meanwhile. To list RA too,
+copy the config and give that offer a `"price"`, such as `"2.00"`, in place
+of its `follow`: you can change it while the bot runs ("New prices while the
+bot runs", below).
+
 Everything else is the kit's `run()`: it keeps the offers listed with one
 long-poll heartbeat, accepts takes, locks, claims, refunds after the time
 limits, and resumes every trade after a crash or a restart. Each lock, claim
@@ -123,15 +130,18 @@ before anything is read or sent.
 
 An offer (in `offers` or `bids`):
 `{"symbol": "TAZ", "total": "30", "min": "1", "max": "5", "price": "1.08"}`,
-or, to follow the reference price,
-`{"symbol": "RA", "total": "6", "min": "1", "max": "2", "follow": {"offsetBps": 200, "limitPrice": "1.90"}}`,
+or, to follow the reference price (offers of C only, for now),
+`{"symbol": "C", "total": "100", "min": "5", "max": "50", "follow": {"offsetBps": 200, "limitPrice": "1.00"}}`,
 or, for SOUL, to track SOUL's price on sources outside the board,
 `{"symbol": "SOUL", "total": "200000", "min": "1000", "max": "50000", "track": {"source": "average", "marginPct": 4, "limitPrice": "0.0025"}}`.
 Each has a `price`, a `follow` or a `track`, exactly one. Amounts are whole
 tokens and prices are USDC per whole token, both written as text.
 `offsetBps` is the offset from the reference price in basis points (200 is
 +2%); `limitPrice` is the lowest price of a sell and the highest of a buy;
-an optional `dailyMax` caps what the offer fills in 24 hours. In a `track`,
+an optional `dailyMax` caps what the offer fills in 24 hours. Beside a
+`price`, an optional `"priceRange": {"min": "1.00", "max": "1.20"}` names
+the lowest and the highest price the entry may get ("New prices while the
+bot runs", below). In a `track`,
 `source` names where the bot reads SOUL's price, `marginPct` is how far
 over that price a sell lists and how far under it a buy lists, in percent
 (a number: 4 is 4%), and `limitPrice` is as in a `follow` ("Offers that
@@ -148,6 +158,91 @@ up to 2 TAZ into bids at 1.05 or more every 120 seconds (`sellDownTo`);
 `maxPrice` instead of `minPrice` buys from asks at that price or less
 (`buyUpTo`). `everyS` is at least 10; `maxLegs` (1 to 8) caps the trades
 of one order.
+
+## New prices while the bot runs
+
+A running bot reads its config file again every few seconds, and takes up a
+change of `offers`, `bids` or `take` at once, with no restart, for every
+token. It says what it lists from then on, in a line that starts
+"The config ... was changed: the bot now keeps listed". **There is no dry run
+and no question in between, on mainnet too: what you save trades.** Change
+everything that belongs together, then save the file once, and give your
+prices a `priceRange` (below), which catches a wrong digit.
+
+- **Another `price`** is set on the listed offer in place:
+  `Offer #7 repriced from 1.05 to 1.08 USDC.` The offer keeps its number, its
+  trades and what is left of it. With `sizeFromBalances` too: a new price alone
+  lists nothing again and reads no balance, except that a bid which pays more
+  now has its size looked at.
+- **Other amounts, another token, another `mode` or other `follow` settings**
+  make a new offer: the old one is cancelled, and the new one is listed. So
+  does an entry that begins to follow the reference price, or stops.
+- **An entry you take out** has its offer cancelled, and one you add is listed.
+- **A recurring order** keeps its time when only its `minPrice` or `maxPrice`
+  changed. With any other change it is a new order, due at once.
+
+The bot first cancels what the config no longer lists, then sets the new
+prices, then lists what is new. When both sides of a token move, the change
+that is better for the bot goes first (a sell up, a bid down) and the other
+one waits for it, so that its bid never meets its own sell.
+
+The board sets a new price on an offer at most once every 10 seconds. When a
+change comes too soon (`TOO_SOON`), or the board does not answer, the offer
+stays listed and the bot tries again, after 10 seconds and then every minute:
+a line that starts "Offer #7 could not be repriced yet" says so. Nothing is
+cancelled or listed again for that, and the other offers get their new prices
+meanwhile. Three new prices do take a new listing: one the board refuses for
+good, one for an offer that has had 500 of them, and one of a SOUL entry with a
+`price` beside another on the same side that tracks SOUL's price (the bot tells
+their offers apart by the first never having had another price).
+
+**Takes at the moment of a change.** A take made before the change is accepted
+at the price its taker saw. One made after it at the old price is not, where
+that price is worse for the bot than the new one, though the kit's own checks
+allow every price the offer has had (checks 14 and 15):
+`Take #12 on offer #7 waits: its price 1.05 USDC is one the offer had before, which the bot replaced at 2026-12-28T15:00:00.000Z.`
+The board cancels such a take after 2 minutes, and that is not a no-show. A
+change counts from the moment the bot has your new price, also while the board
+still lists the old one. After several changes, what counts is when the bot
+began to ask for more than the take's price (on a bid: to pay less). The board
+dates the take and the bot dates the change, so up to 30 seconds between the
+two clocks count as before; for a price that was new when the bot started, none
+do. A take that waits on an offer the config no longer lists, as after new
+amounts, is not accepted, and is cancelled with that offer. Trades already
+accepted go on at their price.
+
+**What needs a restart:** every other setting, and the first entry that tracks
+SOUL's price. When the file also changes one of those, nothing of it is taken
+up, and the bot names the setting. The same goes for a file that cannot be
+read or does not pass the config's checks, and for one in which a bid stands
+at or above the bot's own sell of that token (two prices swapped, say). The
+bot goes on with the config it has, says why once, and takes the file up as
+soon as it is put right.
+
+**`priceRange`** guards a price against a typing error. It is for an entry with
+a `price`:
+
+```json
+"offers": [
+  { "symbol": "C", "total": "100", "min": "5", "max": "100",
+    "price": "1.05", "priceRange": { "min": "1.00", "max": "1.20" } }
+]
+```
+
+A `price` outside the range is refused, at a start and in the file of a running
+bot. The range itself must hold only prices the kit would list the entry at. On
+Cloudflare there is no file to edit: a call gives the running bot new prices,
+and only inside these ranges (`../cloudflare/README.md`, "New prices by a
+call").
+
+An entry that tracks SOUL's price has no `price` to change. Another `source`,
+`marginPct` or `limitPrice` is taken up the same way, and the bot's next look
+at SOUL's price sets the offer's price ("Offers that track SOUL's price",
+below).
+
+A bot started with a changed config does all this with the offers it still has
+listed. `--dry-run` says what a start would do:
+`Would reprice offer #7 from 1.05 to 1.08 USDC.`
 
 ## Offers sized from the balances
 
@@ -386,7 +481,7 @@ When it lists:
   A take held for what is kept has its bid looked at at the next sync (in
   one run, a bid at most once every 5 minutes for this), as the bid's
   listing holds more than the USDC that is not kept; while a take waits on
-  it, the bid waits too, three looks at most, as for any take. A take on a
+  it, the bid waits too, three minutes at most, as for any take. A take on a
   bid of a token that `rebuy` keeps USDC for may spend that USDC.
 - A bid with an amount per day (`dailyMax`) is never listed again by a
   look, so what is kept for it waits until it is listed again. So does
@@ -564,10 +659,12 @@ bot lists is off by as much, which can take up a margin of a few percent.
 ### What the bot does with it
 
 When an entry tracks SOUL's price, the bot first cancels each open offer
-that no entry of its config lists as it is listed now (an entry whose
-amounts you changed, or a fixed entry whose price you changed, lists a new
-offer), as a sync would:
+that no entry of its config lists as it is listed now, as a sync would:
 `Offer #5 cancelled: the config no longer lists it.`
+An entry whose amounts you changed lists a new offer. An entry whose fixed
+price you changed keeps its offer, at the new price ("New prices while the bot
+runs", above); only an entry for the side of SOUL that another entry tracks
+lists a new one for that too.
 Then it starts `run()`, and lists right after, at its first price step.
 Once a minute, right before the bot checks its offers against its config,
 a price step reads the sources that are due, works out each entry's price
@@ -622,8 +719,10 @@ its SOUL bids; when both sides track, both have none. Their offers are
 cancelled, as for no price, and listed again once the prices are apart:
 `Offer #7 cancelled: its price now would meet this bot's own SOUL sell; the bot lists it again once it has a price.`
 That can come when the two sides track different sources, or a fixed price
-near SOUL's. An entry that follows the reference price is left out: the bot
-does not know its price.
+near SOUL's. After a new fixed price, a tracked offer of the other side can
+still be listed at or past it while its own price now is not: the bot reprices
+it at once, however small the move. An entry that follows the reference price
+is left out: the bot does not know its price.
 
 When a cancel fails (the board does not answer, or limits the bot), the
 offer stays listed: the bot holds every take on it, does not list its entry
@@ -671,14 +770,15 @@ same terms, once SOUL has moved more than about half the gap between two
 of their prices, a restart gives an offer, open (above) or closed, to the
 neighbouring entry, not the one that listed it: a take that waited across
 the restart is then accepted at most 0.5% worse than that entry's price
-now, a price the config itself lists those terms at. A fixed entry's offer
-is one that never had another price: a take on it keeps the kit's rule, at
-that price only, and a take on a following entry's offer keeps the kit's
-rule. While the config has an entry that tracks SOUL's price, an offer the
-bot repriced is never taken for a fixed entry's, even once its price is
-that entry's (a config without one keeps the kit's own rule, as before). A
-take on an offer that no entry lists is held, and the bot cancels that
-offer (before `run()` starts, and at each sync while that cancel fails):
+now, a price the config itself lists those terms at. An entry with a fixed
+price on the side of SOUL that another entry tracks has only an offer that
+never had another price: an offer the bot repriced is never taken for it,
+even once its price is that entry's. A take on any other fixed entry's offer
+is accepted at the offer's price, or at the one before when it was made
+before the change ("New prices while the bot runs", above); a take on a
+following entry's offer keeps the kit's rule. A take on an offer that no
+entry lists is held, and the bot cancels that offer (before `run()` starts,
+and at each sync while that cancel fails):
 `Take #12 on offer #5 waits: no entry of the config lists this offer as it is listed now: the bot cancels it.`
 On an offer of an entry that tracks SOUL's price the bot adds a rule of its
 own: it accepts a take only when all of these hold, and otherwise holds it,
@@ -692,6 +792,7 @@ with a line that starts "Take #12 on offer #7 waits" and says why:
   the machine's clock (a clock that stepped back since that read) never
   counts as one, not even once the clock has passed its time again;
 - the take's price is within the entry's `limitPrice`;
+- the take's price does not meet the bot's own other side of SOUL;
 - the take's price is no worse for the bot than its price now by more than
   0.5%.
 
@@ -879,10 +980,10 @@ npm run seller -- --dry-run
 
 The bot makes its full start (the key files, the RPC allowlist, the pinned
 chain, the preflight), then reads the board (its open offers, the feed of done
-trades, the reference price) and prints what it would list and take. It sends
-nothing: its board calls can only be GETs, its chain transports refuse every
-send, and its closing lines count the writes and sends it refused (always 0)
-and name any check a real start would stop on. When a board read gets no
+trades, the reference price) and prints what it would list, reprice and take.
+It sends nothing: its board calls can only be GETs, its chain transports
+refuse every send, and its closing lines count the writes and sends it refused
+(always 0) and name any check a real start would stop on. When a board read gets no
 answer, it says what happened in one sentence and skips the board reads after
 it. With `sizeFromBalances` it prints what a look at the balances would do
 now; with `rebuy` also what is kept for each token, with what it counted, the
@@ -915,6 +1016,8 @@ that track SOUL's price", above).
 - Its state is in `dataDir` either way. Start it again and it resumes every
   trade where it was, from the board and the chains; it never sends anything
   blindly twice.
+- New prices, offers and orders need no restart ("New prices while the bot
+  runs", above).
 
 ## Upgrading the kit
 
@@ -1063,6 +1166,7 @@ through a proxy.
 | File | What it is |
 |---|---|
 | `seller-bot.ts` | The seller bot, and the runner both bots use. |
+| `live-prices.ts` | New prices for a running bot: its config file read again, the range a price stays in, and which takes at an earlier price still count. |
 | `soul-price.ts` | SOUL's price from outside the board (CoinPaprika, CoinMarketCap, CoinGecko, KuCoin, Gate), for the entries that track it. |
 | `buyer-bot.ts` | The buyer bot. |
 | `seller.devnet.example.json`, `buyer.devnet.example.json` | Their configs. |

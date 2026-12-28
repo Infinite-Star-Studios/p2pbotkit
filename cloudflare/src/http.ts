@@ -5,15 +5,19 @@
  *   GET  /bots/<name>/logs?n=200   a bot's latest lines
  *   POST /bots/<name>/dry-run      what it would list and take; sends nothing (a stopped bot)
  *   POST /bots/<name>/start        the preflight, then it runs (mainnet: the body {"mainnet": true})
+ *   POST /bots/<name>/prices       new prices for its entries, at once: the body {"offers": {"C": "1.05"}, "bids": {"C": "0.97"}}
  *   POST /bots/<name>/stop         its offers cancelled, its trades finished, then it stops
  *   POST /bots/<name>/halt         it stops at once; its trades wait for the next start
  *
  * Every call needs `Authorization: Bearer <CONTROL_TOKEN>`, a Worker secret of
  * 32 or more characters; while CONTROL_TOKEN is not set, every call is
- * refused (503). `?text` answers in plain lines rather than JSON. No call can
- * change what a bot trades: that is bots.json, deployed with the Worker.
+ * refused (503). `?text` answers in plain lines rather than JSON. What a bot
+ * trades is bots.json, deployed with the Worker: a call can change its prices
+ * alone, each only inside the range bots.json gives that entry (`priceRange`,
+ * prices.ts), and none of an entry without one.
  */
 import type { Reply } from './fleet.js';
+import type { PriceRow } from './prices.js';
 
 /** The fleet's control calls, as the Durable Object's stub serves them. */
 export interface FleetApi {
@@ -21,6 +25,7 @@ export interface FleetApi {
   logs(name: string, n?: number): Reply | Promise<Reply>;
   dryRun(name: string): Promise<Reply>;
   start(name: string, mainnet: boolean): Promise<Reply>;
+  prices(name: string, body: unknown): Reply | Promise<Reply>;
   stop(name: string): Promise<Reply>;
   halt(name: string): Promise<Reply>;
 }
@@ -52,15 +57,27 @@ export async function refusal(request: Request, token: unknown): Promise<Respons
   return null;
 }
 
-/** The body of a start: {"mainnet": true} is the yes a mainnet bot needs; anything else is no. */
-async function mainnetYes(request: Request): Promise<boolean> {
+/** A request's JSON body; undefined when it has none, or it is not JSON. */
+async function jsonOf(request: Request): Promise<unknown> {
   try {
-    const b = (await request.json()) as unknown;
-    return !!b && typeof b === 'object' && (b as { mainnet?: unknown }).mainnet === true;
+    return (await request.json()) as unknown;
   } catch {
-    return false;
+    return undefined;
   }
 }
+
+/** The body of a start: {"mainnet": true} is the yes a mainnet bot needs; anything else is no. */
+async function mainnetYes(request: Request): Promise<boolean> {
+  const b = await jsonOf(request);
+  return !!b && typeof b === 'object' && (b as { mainnet?: unknown }).mainnet === true;
+}
+
+/** A bot's fixed prices in lines: which counts now, where it comes from, and what a call may set it to. */
+const priceLines = (p: { usdc: string; entries: PriceRow[] }): string[] => p.entries.map((r) => {
+  const from = r.from === 'call' ? `given by a call at ${r.at} (bots.json: ${r.botsJson})` : 'from bots.json';
+  const range = r.range ? `a call may set it from ${r.range.min} to ${r.range.max}` : 'only a deploy changes it (no priceRange)';
+  return `  ${r.entry} at ${r.price} ${p.usdc}: ${from}; ${range}`;
+});
 
 /** A bot's prices as status gives them (fleet.ts, Pricing), read loosely: the reply is plain JSON. */
 interface PricingText {
@@ -125,12 +142,14 @@ function asText(r: Reply): string {
         out.push(`  offers sized from the balances every ${z.everyS} s: ${z.lastLookAt ? `last look ${z.lastLookAt}, ${next}` : 'no look kept: its next session looks'}`);
         if (z.lastLook) out.push(`  last look: ${z.lastLook}`);
       }
+      if (x.prices && typeof x.prices === 'object') out.push(...priceLines(x.prices as Parameters<typeof priceLines>[0]));
       // Entries that track SOUL's price: each source as the fleet's feed keeps it, then each entry.
       if (x.pricing && typeof x.pricing === 'object') out.push(...pricingLines(x.pricing as PricingText));
       if (Array.isArray(x.runningTrades)) out.push(`  running trades: ${(x.runningTrades as Array<{ id: number; status: string }>).map((t) => `#${t.id} (${t.status})`).join(', ') || 'none'}`);
       for (const l of (x.lastLines as string[] | undefined) ?? []) out.push(`  ${l}`);
     }
   }
+  if (b.prices && typeof b.prices === 'object') out.push(`${String(b.name)}: ${String(b.mode)}`, ...priceLines(b.prices as Parameters<typeof priceLines>[0]));
   if (Array.isArray(b.lines)) out.push(...(b.lines as string[]));
   if (typeof b.note === 'string') out.push(b.note);
   if (Array.isArray(b.runningTrades)) out.push(`Running trades: ${(b.runningTrades as Array<{ id: number; status: string }>).map((t) => `#${t.id} (${t.status})`).join(', ')}`);
@@ -142,7 +161,7 @@ const respond = (r: Reply, text: boolean): Response => text
   ? plain(r.status, asText(r))
   : new Response(`${JSON.stringify(r.body, null, 2)}\n`, { status: r.status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
 
-const ROUTE = /^\/bots\/([a-z][a-z0-9-]{0,30})\/(logs|dry-run|start|stop|halt)\/?$/;
+const ROUTE = /^\/bots\/([a-z][a-z0-9-]{0,30})\/(logs|dry-run|start|prices|stop|halt)\/?$/;
 
 /** Serve one control call. */
 export async function handle(request: Request, token: unknown, fleet: FleetApi): Promise<Response> {
@@ -156,7 +175,7 @@ export async function handle(request: Request, token: unknown, fleet: FleetApi):
     return respond(await fleet.status(), text);
   }
   const m = ROUTE.exec(url.pathname);
-  if (!m) return plain(404, 'Not found. The calls: GET /status, GET /bots/<name>/logs, POST /bots/<name>/dry-run, /start, /stop, /halt.');
+  if (!m) return plain(404, 'Not found. The calls: GET /status, GET /bots/<name>/logs, POST /bots/<name>/dry-run, /start, /prices, /stop, /halt.');
   const [, name, action] = m as unknown as [string, string, string];
   if (action === 'logs') {
     if (request.method !== 'GET') return plain(405, `GET /bots/${name}/logs.`, { allow: 'GET' });
@@ -166,6 +185,7 @@ export async function handle(request: Request, token: unknown, fleet: FleetApi):
   switch (action) {
     case 'dry-run': return respond(await fleet.dryRun(name), text);
     case 'start': return respond(await fleet.start(name, await mainnetYes(request)), text);
+    case 'prices': return respond(await fleet.prices(name, await jsonOf(request)), text);
     case 'stop': return respond(await fleet.stop(name), text);
     default: return respond(await fleet.halt(name), text);
   }

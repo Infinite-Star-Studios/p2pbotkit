@@ -1,9 +1,10 @@
 /**
  * The control API (src/http.ts): every call needs the control token (none
  * set: every call refused), the routes reach the fleet's calls, a start's
- * mainnet yes is only {"mainnet": true}, and ?text answers in lines (with
- * the prices of a bot whose entries track SOUL's price, and the whole last
- * look of a bot with rebuy).
+ * mainnet yes is only {"mainnet": true}, a call for new prices hands its JSON
+ * body on, and ?text answers in lines (with a bot's fixed prices and where
+ * each comes from, the prices of a bot whose entries track SOUL's price, and
+ * the whole last look of a bot with rebuy).
  */
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,6 +16,16 @@ const TOKEN = 'k'.repeat(TOKEN_MIN);
 /** A sell and a bid that track SOUL's price, in words (describeOffer). */
 const TRACKED_SELL = 'sell 200000 SOUL (1000 to 50000 per trade) tracking the average of SOUL on coinmarketcap, coingecko, kucoin and gate +4%, never below 0.0025 USDC';
 const TRACKED_BID = 'buy 200000 SOUL (1000 to 50000 per trade) tracking SOUL on kucoin -3%, never above 0.0032 USDC';
+
+/** A bot's fixed prices, as status and a call's answer give them: one a call gave, one of bots.json with a range, one without. */
+const PRICES = {
+  usdc: 'USDC',
+  entries: [
+    { entry: 'sell C', price: '1.08', from: 'call', at: '2026-12-28T15:00:00.000Z', botsJson: '1.05', range: { min: '1.00', max: '1.20' } },
+    { entry: 'sell RA', price: '1.95', from: 'bots.json', at: null, botsJson: '1.95', range: null },
+    { entry: 'buy C', price: '0.97', from: 'bots.json', at: null, botsJson: '0.97', range: { min: '0.80', max: '0.99' } }
+  ]
+};
 
 function fake(o: { sized?: boolean; tracked?: boolean } = {}): FleetApi & { calls: Array<[string, ...unknown[]]> } {
   const calls: Array<[string, ...unknown[]]> = [];
@@ -64,6 +75,7 @@ function fake(o: { sized?: boolean; tracked?: boolean } = {}): FleetApi & { call
     logs: (name, n) => { calls.push(['logs', name, n]); return ok({ lines: ['one', 'two'] }); },
     dryRun: async (name) => { calls.push(['dryRun', name]); return ok({ lines: ['Dry run done: nothing was sent.'] }); },
     start: async (name, mainnet) => { calls.push(['start', name, mainnet]); return mainnet ? ok({ lines: ['Started on mainnet'] }) : { status: 409, body: { ok: false, error: 'no yes' } }; },
+    prices: (name, body) => { calls.push(['prices', name, body]); return body === undefined ? { status: 400, body: { ok: false, error: 'no prices' } } : ok({ name, mode: 'running', prices: PRICES, note: 'Its session has them now.' }); },
     stop: async (name) => { calls.push(['stop', name]); return ok({ note: 'stopping' }); },
     halt: async (name) => { calls.push(['halt', name]); return ok({ note: 'halted', runningTrades: [{ id: 40, status: 'pha_locked' }] }); }
   };
@@ -121,6 +133,34 @@ describe('the routes', () => {
     }
     await handle(req('/bots/market/start', { method: 'POST', body: '{"mainnet": true}' }), TOKEN, f);
     assert.deepEqual(f.calls.map((c) => c[2]), [false, false, false, false, false, false, true]);
+  });
+
+  test('a call for new prices hands its JSON body to the fleet as it is; no body, or one that is not JSON, is handed on as none', async () => {
+    const f = fake();
+    const post = (body?: string, token?: string) => handle(req('/bots/market/prices', { method: 'POST', ...(body !== undefined ? { body } : {}), ...(token ? { token } : {}) }), TOKEN, f);
+    const r = await post('{"offers": {"C": "1.08"}, "bids": {"C": null}}');
+    assert.equal(r.status, 200);
+    assert.deepEqual((await r.json() as { prices: unknown }).prices, PRICES);
+    assert.equal((await post()).status, 400);
+    assert.equal((await post('C=1.08')).status, 400);
+    assert.deepEqual(f.calls, [['prices', 'market', { offers: { C: '1.08' }, bids: { C: null } }], ['prices', 'market', undefined], ['prices', 'market', undefined]]);
+    assert.equal((await post('{"offers": {"C": "1.08"}}', 'nope')).status, 401);
+    assert.equal((await handle(req('/bots/market/prices'), TOKEN, f)).status, 405, 'a POST');
+    assert.equal(f.calls.length, 3);
+    assert.match(await (await handle(req('/elsewhere'), TOKEN, f)).text(), /\/start, \/prices, \/stop, \/halt\.$/m);
+  });
+
+  test('?text: a bot\'s fixed prices, in status and in the answer to a call: which counts, where it comes from, and what a call may set it to', async () => {
+    const LINES = [
+      '  sell C at 1.08 USDC: given by a call at 2026-12-28T15:00:00.000Z (bots.json: 1.05); a call may set it from 1.00 to 1.20',
+      '  sell RA at 1.95 USDC: from bots.json; only a deploy changes it (no priceRange)',
+      '  buy C at 0.97 USDC: from bots.json; a call may set it from 0.80 to 0.99'
+    ];
+    const answer = await (await handle(req('/bots/market/prices?text', { method: 'POST', body: '{"offers": {"C": "1.08"}}' }), TOKEN, fake())).text();
+    assert.deepEqual(answer.split('\n'), ['market: running', ...LINES, 'Its session has them now.', '']);
+    const f: FleetApi = { ...fake(), status: () => ({ status: 200, body: { ok: true, bots: [{ name: 'market', network: 'mainnet', mode: 'running', since: '2026-12-28T00:00:00Z', secrets: 'set', openOffers: [6, 7], prices: PRICES, lastLines: ['a line'] }] } }) };
+    const s = await (await handle(req('/status?text'), TOKEN, f)).text();
+    assert.deepEqual(s.split('\n'), ['market (mainnet): running since 2026-12-28T00:00:00Z', '  open offers: #6, #7', ...LINES, '  a line', '']);
   });
 
   test('?text answers in lines: the status per bot, a call\'s lines, its note and error', async () => {

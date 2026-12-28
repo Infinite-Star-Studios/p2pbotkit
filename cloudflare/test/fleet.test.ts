@@ -92,6 +92,12 @@ class FakeKit {
   usdc = 10n ** 12n;
   /** What the board says is left of an offer (raw units; its total when not set). */
   left = new Map<number, bigint>();
+  /** The price the board lists an offer at, where it is not the record's (a reprice the board never took). */
+  boardPrice = new Map<number, string>();
+  /** What the next reprices are answered, in turn: an error, thrown before the board took the price. */
+  repriceErrors: Error[] = [];
+  /** While set, a reprice waits for it, its record written and the board not asked yet. */
+  repriceGate: Promise<void> | null = null;
   /** How often the balances and the board's word on an offer were read. */
   reads = { balances: 0, readFunds: 0, heartbeat: 0 };
   #next = 1;
@@ -99,23 +105,35 @@ class FakeKit {
   constructor(readonly clock: () => number, network: 'devnet' | 'mainnet', public sleep: (ms: number) => Promise<void> = async () => {}) { this.network = network; }
   count(fn: string): number { return this.calls.filter((c) => c.fn === fn).length; }
   #call(fn: string, arg?: unknown) { this.calls.push({ fn, arg, at: this.clock() }); }
+  /** As the store's patchOffer: a price joins the history, unless it is the last one there already. */
+  #record(o: LocalOffer, price: string) {
+    o.price = price;
+    if (o.priceHistory.at(-1)?.price !== price) o.priceHistory = [...o.priceHistory, { price, at: this.clock() }];
+  }
   readonly board = {
     api: 'https://apiops.saturnx.cc',
     // The board's list: the open offers (of one token, when one is asked for), each at its price there.
     offers: async (q: { symbol?: string } = {}, _o?: unknown) => this.offers.filter((o) => o.closedAt == null && (!q.symbol || o.symbol === q.symbol))
-      .map((o) => ({ id: o.id, side: o.side, symbol: o.symbol, status: 'open', price: o.price, remaining: (this.left.get(o.id) ?? BigInt(o.tazTotal)).toString() })),
+      .map((o) => ({ id: o.id, side: o.side, symbol: o.symbol, status: 'open', price: this.boardPrice.get(o.id) ?? o.price, remaining: (this.left.get(o.id) ?? BigInt(o.tazTotal)).toString() })),
     recent: async () => ({ trades: [], next: null }),
     reference: async () => { throw new Error('no reference on the fake kit'); },
     heartbeat: async (id: number) => {
       this.reads.heartbeat++;
       const o = this.offers.find((x) => x.id === id && x.closedAt == null);
       if (!o) throw new Error(`the fake board has no open offer #${id}`);
-      return { offer: { id, status: 'open', remaining: (this.left.get(id) ?? BigInt(o.tazTotal)).toString(), follow: null }, trades: [], waited: false };
+      return { offer: { id, status: 'open', price: this.boardPrice.get(id) ?? o.price, remaining: (this.left.get(id) ?? BigInt(o.tazTotal)).toString(), follow: null }, trades: [], waited: false };
     }
   };
   readonly store = {
-    listOffers: async () => this.offers.map((o) => ({ ...o })),
+    listOffers: async () => this.offers.map((o) => ({ ...o, priceHistory: [...o.priceHistory] })),
     listTrades: async () => this.trades.map((t) => ({ ...t })),
+    /** A new price in the record alone: the board goes on listing the one it had. */
+    patchOffer: async (id: number, patch: { price?: string }): Promise<LocalOffer> => {
+      const o = this.offers.find((x) => x.id === id)!;
+      if (!this.boardPrice.has(id)) this.boardPrice.set(id, o.price);
+      this.#record(o, patch.price!);
+      return { ...o, priceHistory: [...o.priceHistory] };
+    },
     listPending: async () => []
   };
   readonly pha = {
@@ -141,7 +159,7 @@ class FakeKit {
     const rec: LocalOffer = {
       id: this.#next++, network: this.network, side: o.side, symbol: o.symbol, makerPha: this.address.pha, makerBase: this.address.base,
       tazTotal: raw(o.total), tazMin: raw(o.min), tazMax: raw(o.max), price: usdcToRaw(o.price!).toString(), makerToken: 'ab'.repeat(32), tokenSource: 'client',
-      priceHistory: [], follow: null, acceptOnTheirOwn: o.acceptOnTheirOwn !== false, mode: o.mode ?? 'standard', createdAt: this.clock(), closedAt: null
+      priceHistory: [{ price: usdcToRaw(o.price!).toString(), at: this.clock() }], follow: null, acceptOnTheirOwn: o.acceptOnTheirOwn !== false, mode: o.mode ?? 'standard', createdAt: this.clock(), closedAt: null
     };
     this.offers.push(rec);
     return rec;
@@ -151,13 +169,18 @@ class FakeKit {
     const o = this.offers.find((x) => x.id === id);
     if (o) o.closedAt = this.clock();
   }
-  /** As the kit: a new fixed price for an open offer, kept with the offer's price history; the board takes it. */
+  /** As the kit: a new fixed price for an open offer, kept with the offer's price history before the board is asked; the board takes it. */
   async repriceOffer(id: number, change: { price: string }) {
     this.#call('repriceOffer', { id, ...change });
     const o = this.offers.find((x) => x.id === id && x.closedAt == null);
     if (!o) throw new Error(`the fake board has no open offer #${id}`);
-    o.price = usdcToRaw(change.price).toString();
-    o.priceHistory = [...o.priceHistory, { price: o.price, at: this.clock() }];
+    const before = this.boardPrice.get(id) ?? o.price;
+    this.#record(o, usdcToRaw(change.price).toString());
+    this.boardPrice.set(id, before);
+    if (this.repriceGate) await this.repriceGate;
+    const e = this.repriceErrors.shift();
+    if (e) throw e;
+    this.boardPrice.delete(id);
   }
   async buyUpTo(o: unknown) { this.#call('buyUpTo', o); return []; }
   async sellDownTo(o: unknown) { this.#call('sellDownTo', o); return []; }
@@ -1448,7 +1471,7 @@ describe('offers that track SOUL\'s price (track): the fleet\'s one feed', () =>
   /** The control API in front of a world's fleet, as the Worker serves it. */
   const api = (w: World): FleetApi => ({
     status: () => w.fleet.status(), logs: (n, k) => w.fleet.logs(n, k), dryRun: (n) => w.fleet.dryRun(n),
-    start: (n, mainnet) => w.fleet.start(n, { mainnet }), stop: (n) => w.fleet.stop(n), halt: (n) => w.fleet.halt(n)
+    start: (n, mainnet) => w.fleet.start(n, { mainnet }), prices: (n, body) => w.fleet.prices(n, body), stop: (n) => w.fleet.stop(n), halt: (n) => w.fleet.halt(n)
   });
   const statusText = async (w: World) => (await handle(new Request('https://p2p-bots.example.workers.dev/status?text', { headers: { authorization: `Bearer ${TOKEN}` } }), TOKEN, api(w))).text();
 
@@ -1997,6 +2020,363 @@ describe('offers that track SOUL\'s price (track): the fleet\'s one feed', () =>
   });
 });
 
+describe('new prices by a call (POST /bots/<name>/prices): in force in the running session at once, kept for the next ones, and only inside the ranges of bots.json', () => {
+  const C_SELL = { symbol: 'C', total: '100', min: '5', max: '100', price: '1.05', priceRange: { min: '1.00', max: '1.20' } };
+  const C_BID = { symbol: 'C', total: '100', min: '5', max: '100', price: '0.97', priceRange: { min: '0.80', max: '1.10' } };
+  const RA_SELL = { symbol: 'RA', total: '6', min: '1', max: '2', price: '1.95' };
+  /** A sell and a bid for C, each with a range, and a sell of RA without one. */
+  const bot = (o: Record<string, unknown> = {}) => devnetBot({ offers: [C_SELL, RA_SELL], bids: [C_BID], ...o });
+  const botOf = (w: World, name = 'market') => (w.fleet.status().body.bots as Array<Record<string, unknown>>).find((b) => b.name === name)!;
+  /** Status's prices in short: "sell C 1.08 call". */
+  const pricesOf = (w: World) => (botOf(w).prices as { entries: Array<{ entry: string; price: string; from: string }> }).entries.map((e) => `${e.entry} ${e.price} ${e.from}`);
+  const said = (w: World, re: RegExp) => w.host.lines.filter((l) => re.test(l));
+  /** What was sent for the offers, in order: "repriceOffer 1 1.12", "cancelOffer 2", "postOffer C 1.05". */
+  const sends = (kit: FakeKit, from = 0) => kit.calls.slice(from).filter((c) => ['postOffer', 'cancelOffer', 'repriceOffer'].includes(c.fn)).map((c) => {
+    if (c.fn === 'cancelOffer') return `cancelOffer ${String(c.arg)}`;
+    const a = c.arg as { id?: number; symbol?: string; price?: string };
+    return `${c.fn} ${a.id ?? a.symbol} ${a.price}`;
+  });
+  /** A started bot in the middle of its first session, its offers listed: #1 the sell of C, #2 of RA, #3 the bid. */
+  async function running(cfg: Record<string, unknown> = bot(), setUp: (kit: FakeKit) => void = () => {}): Promise<{ w: World; kit: FakeKit; alarm: Promise<void> }> {
+    const w = world({ market: cfg });
+    assert.equal((await w.fleet.start('market')).status, 200);
+    const kit = w.kits.get('market')!;
+    setUp(kit);
+    const alarm = w.fleet.alarm();
+    await w.vt.advance(65_000);
+    return { w, kit, alarm };
+  }
+  const take = (id: number, price: string, madeAt: number) => ({ id, price: usdcToRaw(price).toString(), createdAt: Math.floor(madeAt / 1000), status: 'requested' }) as unknown as Trade;
+  const accepts = async (kit: FakeKit, t: Trade, offerId: number) => kit.policy!.accept!(t, { offer: (await kit.store.listOffers()).find((o) => o.id === offerId)!, checks: { ok: true } } as never);
+
+  test('the session that runs reprices its offers at once and in place; the sessions after it have the prices and list nothing twice; status says which price counts and where it came from', async () => {
+    const { w, kit, alarm } = await running();
+    assert.deepEqual(sends(kit), ['postOffer C 1.05', 'postOffer RA 1.95', 'postOffer C 0.97']);
+    assert.deepEqual(pricesOf(w), ['sell C 1.05 bots.json', 'sell RA 1.95 bots.json', 'buy C 0.97 bots.json']);
+    const n = kit.calls.length, at = w.vt.now();
+    const r = w.fleet.prices('market', { offers: { C: '1.15' }, bids: { C: '1.02' } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.mode, 'running');
+    assert.match(String(r.body.note), /^Its session has them now and reprices its offers within seconds/);
+    const since = new Date(at).toISOString();
+    const rows = {
+      usdc: 'mUSDC',
+      entries: [
+        { entry: 'sell C', price: '1.15', from: 'call', at: since, botsJson: '1.05', range: { min: '1.00', max: '1.20' } },
+        { entry: 'sell RA', price: '1.95', from: 'bots.json', at: null, botsJson: '1.95', range: null },
+        { entry: 'buy C', price: '1.02', from: 'call', at: since, botsJson: '0.97', range: { min: '0.80', max: '1.10' } }
+      ]
+    };
+    assert.deepEqual(r.body.prices, rows);
+    await w.vt.advance(0);
+    assert.deepEqual(sends(kit, n), ['repriceOffer 1 1.15', 'repriceOffer 3 1.02']);
+    assert.ok(kit.calls.slice(n).every((c) => c.at === at), 'at once: not at the next sync, nor at the next session');
+    assert.deepEqual(botOf(w).prices, rows);
+    assert.deepEqual(botOf(w).offers, ['sell 100 C (5 to 100 per trade) at 1.15 mUSDC', 'sell 6 RA (1 to 2 per trade) at 1.95 mUSDC', 'buy 100 C (5 to 100 per trade) at 1.02 mUSDC']);
+    assert.equal(said(w, /\[market\] New prices by a call: sell C from 1\.05 to 1\.15, buy C from 0\.97 to 1\.02 mUSDC\.$/).length, 1);
+    assert.equal(said(w, /Offer #1 repriced from 1\.05 to 1\.15 mUSDC\.$/).length, 1);
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+    // Two more sessions, and a third in a new instance with the same bots.json (an eviction, new code): the same prices, nothing sent.
+    await session(w);
+    const w2 = world({ market: bot() }, {}, w);
+    await session(w2);
+    await session(w2);
+    assert.equal(kit.count('run'), 4);
+    assert.equal(sends(kit, n).length, 2, sends(kit, n).join(', '));
+    assert.deepEqual(botOf(w2).prices, rows);
+    assert.equal(said(w2, /counts no longer/).length, 0);
+    // The same call again changes nothing; null takes a price back.
+    const again = w2.fleet.prices('market', { offers: { C: '1.150' } });
+    assert.match(String(again.body.note), /^These prices count already/);
+    const back = w2.fleet.prices('market', { offers: { C: null }, bids: { C: null } });
+    assert.equal(back.status, 200);
+    assert.match(String(back.body.note), /^Its next session starts with them\.$/);
+    assert.equal(w2.kvMap.has('prices:market'), false, 'nothing is kept of prices that are bots.json\'s own');
+    await session(w2);
+    assert.deepEqual(sends(kit, n).slice(2), ['repriceOffer 3 0.97', 'repriceOffer 1 1.05'], 'down: the bid first');
+  });
+
+  test('sizes from the balances: the offers keep the amounts they are listed at; no offer is cancelled and no balance read for a call, in that session or the next', async () => {
+    const { w, kit, alarm } = await running(bot({ offers: [C_SELL], sizeFromBalances: true, sizeEveryS: 3_600 }), (k) => {
+      k.tokens.set('C', tokenToRaw('C', '41.5'));
+      k.usdc = usdcToRaw('50');
+    });
+    assert.deepEqual(kit.offers.map((o) => o.tazTotal), [tokenToRaw('C', '41.5').toString(), tokenToRaw('C', '51.54').toString()], 'not the config\'s 100');
+    const n = kit.calls.length, reads = { ...kit.reads };
+    assert.equal(w.fleet.prices('market', { offers: { C: '1.10' }, bids: { C: '0.95' } }).status, 200);
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+    await session(w);
+    assert.deepEqual(sends(kit, n), ['repriceOffer 1 1.10', 'repriceOffer 2 0.95']);
+    assert.equal(kit.reads.balances, reads.balances);
+    assert.equal(kit.reads.readFunds, reads.readFunds);
+    assert.deepEqual(kit.offers.map((o) => o.closedAt), [null, null]);
+  });
+
+  test('a take at the moment of a call: one made just before it is accepted at the price its taker saw, in that session and in the next; one made after it is not', async () => {
+    const { w, kit, alarm } = await running();
+    const at = w.vt.now();
+    w.fleet.prices('market', { offers: { C: '1.15' } });
+    await w.vt.advance(1_000);
+    assert.equal(await accepts(kit, take(1, '1.05', at - 5_000), 1), true);
+    assert.equal(await accepts(kit, take(2, '1.05', at + 60_000), 1), false);
+    assert.equal(await accepts(kit, take(3, '1.15', at + 1_000), 1), true);
+    // The session is cut off now: the one after it holds the same takes to the same rule, from the store.
+    w.cut();
+    void alarm;
+    const w2 = world({ market: bot() }, {}, w);
+    await w2.vt.advance(w2.host.alarmAt! - w2.vt.now());
+    const b = w2.fleet.alarm();
+    await w2.vt.advance(5_000);
+    assert.equal(kit.count('run'), 2);
+    assert.equal(await accepts(kit, take(1, '1.05', at - 5_000), 1), true);
+    assert.equal(await accepts(kit, take(2, '1.05', at + 60_000), 1), false);
+    assert.equal(said(w2, /Take #2 on offer #1 waits: its price 1\.05 mUSDC is one the offer had before, which the bot replaced at /).length, 1);
+    await w2.vt.advance(SESSION_MS);
+    await b;
+    assert.equal(kit.count('postOffer') + kit.count('cancelOffer'), 3, 'the three listings of the start');
+  });
+
+  test('an entry that tracks SOUL\'s price, or follows the reference price, takes no price from a call: refused, and with it the whole call', async () => {
+    const SOUL_SELL = { symbol: 'SOUL', total: '200000', min: '1000', max: '50000', track: { source: 'kucoin', marginPct: 4, limitPrice: '0.0025' } };
+    const FOLLOW = { symbol: 'C', total: '100', min: '5', max: '100', follow: { offsetBps: -200, limitPrice: '1.00' } };
+    const prices = new Prices().set({ kucoin: '0.00286' });
+    const w = world({ market: bot({ offers: [C_SELL, SOUL_SELL], bids: [FOLLOW] }) }, {}, undefined, { prices });
+    // The fake kit lists no offer that follows: only the refusals are looked at here.
+    const kv = JSON.stringify([...w.kvMap]);
+    const soul = w.fleet.prices('market', { offers: { C: '1.10', SOUL: '0.0030' } });
+    assert.equal(soul.status, 409);
+    assert.match(String(soul.body.error), /^sell SOUL tracks SOUL's price \(track\): .* No price was changed\.$/);
+    const c = w.fleet.prices('market', { bids: { C: '0.97' } });
+    assert.equal(c.status, 409);
+    assert.match(String(c.body.error), /^buy C follows the reference price \(follow\): /);
+    assert.equal(JSON.stringify([...w.kvMap]), kv, 'nothing kept');
+    assert.deepEqual(pricesOf(w), ['sell C 1.05 bots.json'], 'status lists the fixed prices; the others are in its offers and its pricing');
+    // Beside a tracked entry the fixed one takes its price, and the tracked offer goes on by its own rule.
+    const w2 = world({ market: bot({ offers: [C_SELL, SOUL_SELL], bids: [] }) }, {}, undefined, { prices });
+    await w2.fleet.start('market');
+    const a = w2.fleet.alarm();
+    await w2.vt.advance(30_000);
+    const kit = w2.kits.get('market')!;
+    assert.equal(w2.fleet.prices('market', { offers: { C: '1.10' } }).status, 200);
+    prices.set({ kucoin: '0.0029' });
+    await w2.vt.advance(90_000);
+    assert.deepEqual(sends(kit), ['postOffer C 1.05', 'postOffer SOUL 0.002975', 'repriceOffer 1 1.10', 'repriceOffer 2 0.003016']);
+    assert.ok((botOf(w2).pricing as Pricing).tracked, 'the price step kept for status still counts after a call');
+    await w2.vt.advance(SESSION_MS);
+    await a;
+  });
+
+  test('TOO_SOON (two calls within ten seconds): the offer stays listed and gets the last price once the board takes it; nothing is cancelled', async () => {
+    const { w, kit, alarm } = await running();
+    const n = kit.calls.length;
+    w.fleet.prices('market', { offers: { C: '1.10' } });
+    await w.vt.advance(3_000);
+    kit.repriceErrors = [new BoardError('TOO_SOON', 409, true, 7, 'reprice')];
+    w.fleet.prices('market', { offers: { C: '1.12' } });
+    await w.vt.advance(30_000);
+    assert.deepEqual(sends(kit, n), ['repriceOffer 1 1.10', 'repriceOffer 1 1.12', 'repriceOffer 1 1.12']);
+    const [, b, c] = kit.calls.slice(n).filter((x) => x.fn === 'repriceOffer').map((x) => x.at);
+    assert.ok(c! - b! >= 10_000 && c! - b! <= 16_000, `${(c! - b!) / 1000} s`);
+    assert.equal(kit.boardPrice.size, 0);
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+    assert.equal(kit.count('cancelOffer'), 0);
+  });
+
+  test('a session cut off in the middle of a change: the next one has the price, asks the board, sends it only if it is not there, and lists nothing twice', async () => {
+    for (const took of [false, true]) {
+      const { w, kit } = await running();
+      const n = kit.calls.length;
+      // The kit has written its record and asked the board; no answer has come when the object is reset.
+      kit.repriceGate = new Promise<void>(() => {});
+      w.fleet.prices('market', { offers: { C: '1.15' } });
+      await w.vt.advance(1_000);
+      assert.deepEqual(sends(kit, n), ['repriceOffer 1 1.15']);
+      w.cut();
+      kit.repriceGate = null;
+      if (took) kit.boardPrice.delete(1);
+      const w2 = world({ market: bot() }, {}, w);
+      await w2.vt.advance(w2.host.alarmAt! - w2.vt.now());
+      const beats = kit.reads.heartbeat;
+      await session(w2);
+      assert.deepEqual(sends(kit, n), took ? ['repriceOffer 1 1.15'] : ['repriceOffer 1 1.15', 'repriceOffer 1 1.15']);
+      assert.equal(kit.reads.heartbeat, beats + 1);
+      assert.equal(kit.boardPrice.size, 0, 'the board has it');
+      await session(w2);
+      assert.equal(kit.count('postOffer'), 3);
+      assert.equal(kit.count('cancelOffer'), 0);
+      assert.deepEqual(pricesOf(w2), ['sell C 1.15 call', 'sell RA 1.95 bots.json', 'buy C 0.97 bots.json']);
+    }
+  });
+
+  test('a call that comes while no session runs, or while one is still starting, reaches the next one', async () => {
+    // A stopped bot: its dry run and its start say so, and its first session lists at the price.
+    const w = world({ market: bot() });
+    const r = w.fleet.prices('market', { offers: { C: '1.15' } });
+    assert.equal(r.status, 200);
+    assert.deepEqual([r.body.mode, r.body.note], ['stopped', 'It is stopped: they count from its next start.']);
+    const words = new RegExp('Prices given by a call count: sell C at 1\\.15 mUSDC \\(bots\\.json: 1\\.05, given \\S+Z\\)\\.$');
+    const dry = (await w.fleet.dryRun('market')).body.lines as string[];
+    assert.ok(dry.some((l) => words.test(l)), dry.join('\n'));
+    assert.ok(dry.some((l) => /sell 100 C \(5 to 100 per trade\) at 1\.15 mUSDC/.test(l)), dry.join('\n'));
+    const started = (await w.fleet.start('market')).body.lines as string[];
+    assert.ok(started.some((l) => words.test(l)), started.join('\n'));
+    // Its session has begun, and its kit is being built, when the next call comes.
+    const make = w.host.makeKit.bind(w.host);
+    let open!: () => void;
+    const gate = new Promise<void>((done) => { open = done; });
+    (w.host as { makeKit: FleetHost['makeKit'] }).makeKit = async (o) => { await gate; return make(o); };
+    const alarm = w.fleet.alarm();
+    await w.vt.advance(2_000);
+    assert.match(String(w.fleet.prices('market', { bids: { C: '1.00' } }).body.note), /^Its session has them now/);
+    open();
+    await w.vt.advance(10_000);
+    const kit = w.kits.get('market')!;
+    assert.deepEqual(sends(kit), ['postOffer C 1.15', 'postOffer RA 1.95', 'postOffer C 1.00'], 'listed at them, not repriced to them');
+    // A bot that stops: kept for its next start, and nothing more is listed or repriced.
+    kit.trades = [{ id: 5, status: 'accepted' } as unknown as LocalTrade];
+    await w.fleet.stop('market');
+    assert.equal(w.fleet.prices('market', { bids: { C: '0.99' } }).body.note, 'It is stopping: they count from its next start.');
+    await w.vt.advance(60_000);
+    assert.deepEqual(sends(kit).slice(3), ['cancelOffer 1', 'cancelOffer 2', 'cancelOffer 3']);
+    kit.trades = [];
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+    assert.equal(botOf(w).mode, 'stopped');
+    assert.deepEqual(pricesOf(w), ['sell C 1.15 call', 'sell RA 1.95 bots.json', 'buy C 0.99 call']);
+  });
+
+  test('a later deploy: one that changes a price of the bot puts bots.json\'s prices back, all of them, and the bot\'s lines say so; one that changes no price keeps the given ones', async () => {
+    const { w, kit, alarm } = await running();
+    w.fleet.prices('market', { offers: { C: '1.15' }, bids: { C: '1.02' } });
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+    const n = kit.calls.length;
+    // New amounts, one more entry, and the same price written another way: no other price.
+    const more = bot({ offers: [{ ...C_SELL, price: '1.050' }, { ...RA_SELL, total: '8' }, SELL] });
+    const w2 = world({ market: more }, {}, w);
+    assert.deepEqual(pricesOf(w2), ['sell C 1.15 call', 'sell RA 1.95 bots.json', 'sell TAZ 1.08 bots.json', 'buy C 1.02 call']);
+    await session(w2);
+    assert.deepEqual(sends(kit, n), ['cancelOffer 2', 'postOffer RA 1.95', 'postOffer TAZ 1.08'], 'C stays as it is');
+    // Another price for the entry that came with that deploy: the file's prices count again, for C too.
+    const m = kit.calls.length;
+    const w3 = world({ market: { ...more, offers: [{ ...C_SELL, price: '1.050' }, { ...RA_SELL, total: '8' }, { ...SELL, price: '1.10' }] } }, {}, w2);
+    assert.deepEqual(pricesOf(w3), ['sell C 1.050 bots.json', 'sell RA 1.95 bots.json', 'sell TAZ 1.10 bots.json', 'buy C 0.97 bots.json']);
+    assert.deepEqual(said(w3, /counts no longer/).map((l) => l.replace(/^\[market\] \S+ /, '')), [
+      '[market] The price a call gave sell C, 1.15, counts no longer: bots.json was deployed with other prices. The price in bots.json counts: 1.050.',
+      '[market] The price a call gave buy C, 1.02, counts no longer: bots.json was deployed with other prices. The price in bots.json counts: 0.97.'
+    ]);
+    await session(w3);
+    assert.deepEqual(sends(kit, m), ['repriceOffer 5 1.10', 'repriceOffer 3 0.97', 'repriceOffer 1 1.050'], 'in place, what is better for the bot first');
+    // They are forgotten for good: the old bots.json again does not bring them back, and it is not said twice.
+    const w4 = world({ market: more }, {}, w3);
+    assert.deepEqual(pricesOf(w4), ['sell C 1.050 bots.json', 'sell RA 1.95 bots.json', 'sell TAZ 1.08 bots.json', 'buy C 0.97 bots.json']);
+    assert.equal(said(w4, /counts no longer/).length, 0);
+  });
+
+  test('a deploy with another range: a given price outside it goes, the others stay; so it goes with its range, its entry, or its bot', async () => {
+    const w = world({ market: bot() });
+    const given = { offers: { C: '1.15' }, bids: { C: '1.02' } };
+    const after = (cfg: Record<string, unknown> | null, from: World = w) => world(cfg ? { market: cfg } : { other: devnetBot() }, {}, from);
+    const kept = () => (w.kvMap.get('prices:market') as { given: Array<{ side: string }> } | undefined)?.given.map((g) => g.side) ?? null;
+    for (const [cfg, why, left] of [
+      [bot({ offers: [{ ...C_SELL, priceRange: { min: '1.00', max: '1.10' } }, RA_SELL] }), /sell C, 1\.15, counts no longer: it is outside its priceRange now \(1\.00 to 1\.10\)\. The price in bots\.json counts: 1\.05\.$/, ['buy']],
+      [bot({ bids: [{ ...C_BID, priceRange: undefined }] }), /buy C, 1\.02, counts no longer: bots\.json gives it no priceRange now\./, ['sell']],
+      [bot({ bids: [] }), /buy C, 1\.02, counts no longer: bots\.json has no such entry now\.$/, ['sell']],
+      [bot({ offers: [{ symbol: 'C', total: '100', min: '5', max: '100', follow: { offsetBps: 200, limitPrice: '1.00' } }] }), /sell C, 1\.15, counts no longer: its price comes from another one now\.$/, ['buy']],
+      // One more sell of C, under the bid a call gave: the two would meet, so the prices given for C go.
+      [bot({ offers: [C_SELL, { ...C_SELL, price: '1.01', max: '50' }] }), /buy C, 1\.02, counts no longer: with bots\.json as it is now, a bid of the bot would stand at or above its own sell\./, null]
+    ] as const) {
+      assert.equal(w.fleet.prices('market', given).status, 200);
+      const w2 = after(cfg as Record<string, unknown>);
+      assert.ok(said(w2, why).length === 1, w2.host.lines.join('\n'));
+      assert.deepEqual(kept(), left);
+      w.kvMap.delete('prices:market');
+    }
+    // A bots.json that cannot be read, or in which the bot's config cannot be used, says nothing of its prices: they wait until it is put right.
+    w.fleet.prices('market', given);
+    const broken = world({ market: { ...bot(), offers: 'x' } }, {}, w);
+    assert.equal(broken.fleet.prices('market', given).status, 409, 'and it takes no new ones meanwhile');
+    assert.deepEqual(kept(), ['sell', 'buy']);
+    assert.deepEqual(pricesOf(after(bot())), ['sell C 1.15 call', 'sell RA 1.95 bots.json', 'buy C 1.02 call']);
+    world([] as unknown as Record<string, unknown>, {}, w);
+    assert.deepEqual(kept(), ['sell', 'buy']);
+    // The bot left bots.json: they go with it.
+    after(null);
+    assert.equal(kept(), null);
+  });
+
+  test('a running bot that leaves bots.json after a call stops with the config it traded with: its offers are its own to the end', async () => {
+    const { w, kit } = await running();
+    w.fleet.prices('market', { offers: { C: '1.15' } });
+    await w.vt.advance(1_000);
+    assert.equal(((w.kvMap.get('cfg:market') as { offers: Array<{ price: string }> }).offers[0]!).price, '1.15');
+    const n = kit.calls.length;
+    w.cut();
+    const w2 = world({ other: devnetBot() }, {}, w);
+    assert.equal(botOf(w2).prices, undefined, 'an orphan has no prices to give');
+    assert.equal(w2.fleet.prices('market', { offers: { C: '1.10' } }).status, 409);
+    await w2.vt.advance(w2.host.alarmAt! - w2.vt.now());
+    await session(w2);
+    assert.deepEqual(sends(kit, n), ['cancelOffer 1', 'cancelOffer 2', 'cancelOffer 3']);
+    assert.equal(botOf(w2).mode, 'stopped');
+  });
+
+  test('what bots.json does not allow is refused whole, with nothing kept or sent, and said in the bot\'s lines; a body that names no prices is a 400', async () => {
+    const { w, kit, alarm } = await running();
+    const n = kit.calls.length;
+    const kv = JSON.stringify([...w.kvMap.keys()]);
+    for (const [body, status, why] of [
+      [{ offers: { C: '1.25' } }, 409, /sell C at 1\.25 is outside its priceRange in bots\.json \(1\.00 to 1\.20\)/],
+      [{ offers: { C: '0.01' }, bids: { C: '0.90' } }, 409, /outside its priceRange/],
+      [{ bids: { C: '0.90' }, offers: { RA: '2.00' } }, 409, /bots\.json gives sell RA no priceRange, so only a deploy changes its price/],
+      [{ offers: { KCAL: '0.01' } }, 409, /no entry to sell "KCAL" for this bot/],
+      [{ bids: { C: '1.06' } }, 409, /The bot's bid for C at 1\.06 would stand at or above its own sell at 1\.05/],
+      [undefined, 400, /body names the new prices, as JSON/],
+      [[], 400, /body names the new prices, as JSON/],
+      [{}, 400, /names no price/],
+      [{ offers: {} }, 400, /names no price/],
+      [{ offers: { C: 1.1 } }, 400, /The new price of sell C is text/],
+      [{ offers: { C: '1.0500001' } }, 400, /The new price of sell C: .*6 decimal places/],
+      [{ offers: { C: ['1.10', '1.11'] } }, 400, /the bot has 1 entry to sell: give one price/],
+      [{ offers: 'C' }, 400, /"offers" is an object of tokens/],
+      [{ offers: { C: '1.10' }, total: '500' }, 400, /unknown key "total" \(allowed: offers, bids\)/]
+    ] as const) {
+      const r = w.fleet.prices('market', body);
+      assert.equal(r.status, status, JSON.stringify(body));
+      assert.match(String(r.body.error), why);
+      assert.match(String(r.body.error), / No price was changed\.$/);
+    }
+    assert.equal(w.fleet.prices('nobody', { offers: { C: '1.10' } }).status, 404);
+    await w.vt.advance(60_000);
+    assert.deepEqual(sends(kit, n), []);
+    assert.equal(JSON.stringify([...w.kvMap.keys()]), kv);
+    assert.equal(said(w, /A call for new prices was refused: /).length, 5, 'the five that bots.json does not allow');
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+  });
+
+  test('several entries of a token on one side: a list, in bots.json\'s order; null in it is bots.json\'s own price', async () => {
+    const ladder = [C_SELL, { ...C_SELL, price: '1.10', max: '50' }, { ...C_SELL, price: '1.15', max: '20' }];
+    const { w, kit, alarm } = await running(bot({ offers: ladder }));
+    const n = kit.calls.length;
+    assert.match(String(w.fleet.prices('market', { offers: { C: '1.12' } }).body.error), /of which the bot has 3 entries to sell: give a list of 3 prices/);
+    const r = w.fleet.prices('market', { offers: { C: ['1.07', null, '1.18'] } });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(pricesOf(w), ['sell C (entry 1 of 3) 1.07 call', 'sell C (entry 2 of 3) 1.10 bots.json', 'sell C (entry 3 of 3) 1.18 call', 'buy C 0.97 bots.json']);
+    await w.vt.advance(1_000);
+    assert.deepEqual(sends(kit, n), ['repriceOffer 1 1.07', 'repriceOffer 3 1.18']);
+    // null alone: all of them back.
+    w.fleet.prices('market', { offers: { C: null } });
+    assert.equal(w.kvMap.has('prices:market'), false);
+    await w.vt.advance(SESSION_MS);
+    await alarm;
+    assert.deepEqual(sends(kit, n).slice(2), ['repriceOffer 1 1.05', 'repriceOffer 3 1.15']);
+  });
+});
+
 describe('rebuy: a sale\'s USDC kept for chosen bids, on a host', () => {
   const SINCE = '2026-09-21T00:00:00Z';
   const C_BID = { symbol: 'C', total: '50', min: '2', max: '50', price: '0.98' };
@@ -2011,7 +2391,7 @@ describe('rebuy: a sale\'s USDC kept for chosen bids, on a host', () => {
   /** The control API in front of a world's fleet, as the Worker serves it. */
   const api = (w: World): FleetApi => ({
     status: () => w.fleet.status(), logs: (n, k) => w.fleet.logs(n, k), dryRun: (n) => w.fleet.dryRun(n),
-    start: (n, mainnet) => w.fleet.start(n, { mainnet }), stop: (n) => w.fleet.stop(n), halt: (n) => w.fleet.halt(n)
+    start: (n, mainnet) => w.fleet.start(n, { mainnet }), prices: (n, body) => w.fleet.prices(n, body), stop: (n) => w.fleet.stop(n), halt: (n) => w.fleet.halt(n)
   });
   const statusText = async (w: World) => (await handle(new Request('https://p2p-bots.example.workers.dev/status?text', { headers: { authorization: `Bearer ${TOKEN}` } }), TOKEN, api(w))).text();
   /**
@@ -2135,7 +2515,7 @@ describe('rebuy: a sale\'s USDC kept for chosen bids, on a host', () => {
     delete open.endedAt;
     kit.trades = [open];
     // Until 10 minutes after its secret: T0 + 9 minutes (review R3-4).
-    const ON_ITS_WAY = '[market] Rebuy: the mUSDC of trade #813, a TAZ sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-09-21T14:22:20Z at the latest), and leaves a listed bid as it is for 3 looks at most, then sizes it on the figures of the moment.';
+    const ON_ITS_WAY = '[market] Rebuy: the mUSDC of trade #813, a TAZ sale, is on its way to this bot; a start lists no bid until it has come in (until 2026-09-21T14:22:20Z at the latest), and leaves a listed bid as it is for 3 minutes at most, then sizes it on the figures of the moment.';
     const first = await dry(w);
     assert.ok(first.includes(ON_ITS_WAY), first.join('\n'));
     assert.ok(!first.some((l) => l.includes('is still to come')), first.join('\n'));

@@ -12,7 +12,8 @@ import { loadBots, PRICE_KEY_SECRETS } from '../src/fleet.js';
 import { describeOffer, sizingWords, plainAmount, lowestListed, trackedSources } from '../../examples/seller-bot.js';
 import { KEYED_SOURCES, type PriceKeys } from '../../examples/soul-price.js';
 import { rebuyWarnings, rebuySharedWords } from '../../examples/rebuy.js';
-import { P2P_CONFIG } from '../../src/index.js';
+import { crossedPrices } from '../../examples/live-prices.js';
+import { P2P_CONFIG, usdcToRaw } from '../../src/index.js';
 import { USDC_DECIMALS } from '../../src/pins.js';
 
 /** The largest value a Worker secret holds (5 KB). */
@@ -29,11 +30,16 @@ export interface BotsFile {
 /**
  * Read and check bots.json: each bot's config as the Worker checks it, its
  * offers in words (a bid that tracks a price with the lowest price it lists
- * at; with sizeFromBalances, the sizing first, with what rebuy keeps, an
- * entry of rebuy that no new sale adds to, and one whose since is still to
- * come at `now`; after the orders, entries of rebuy that buy the same
- * token), and the secrets it needs (with the Worker-wide keys of the price
- * sources it tracks, which are optional).
+ * at; an entry with a priceRange with what a call may set its price to, the
+ * tokens of which the ranges of a sell and a bid overlap, and a range that
+ * reaches the limit of an own entry on the other side that follows or tracks
+ * another price, or of an own order there; with sizeFromBalances, the sizing
+ * first, with what rebuy keeps, an entry of rebuy that no new sale adds to,
+ * and one whose since is still to come at `now`; after the orders, entries of
+ * rebuy that buy the same token), and the secrets it needs (with the
+ * Worker-wide keys of the price sources it tracks, which are optional). A bot
+ * whose fixed bid stands at or above its own fixed sell of a token cannot be
+ * used, as no change to a running bot may bring such prices.
  */
 export function readBotsFile(file: string, now: number = Date.now()): BotsFile {
   if (!existsSync(file)) {
@@ -71,10 +77,47 @@ export function readBotsFile(file: string, now: number = Date.now()): BotsFile {
     }
     const least = plainAmount(P2P_CONFIG[b.cfg.network].base.usdcMin, USDC_DECIMALS);
     for (const w of b.cfg.offers) {
-      lines.push(`  ${sized ? 'lists at most' : 'keeps listed'}: ${describeOffer(w, usdc)}`);
+      lines.push(`  ${sized ? 'lists at most' : 'keeps listed'}: ${describeOffer(w, usdc)}${w.priceRange ? ` (a call may set ${w.priceRange.min} to ${w.priceRange.max})` : ''}`);
       // A bid that tracks a price pays less as SOUL falls: under this price its smallest trade is worth too little to list.
       if (w.track && w.side === 'buy') {
         lines.push(`    as a bid it lists down to ${plainAmount(lowestListed(b.cfg.network, w), USDC_DECIMALS)} ${usdc}: at a lower price its smallest trade (${w.min} ${w.symbol}) is worth under ${least} ${usdc}, the least one trade may be, and it is not listed then`);
+      }
+    }
+    // Two prices swapped, or a digit too many: whoever buys from the bot there sells back to it at a profit. A call and
+    // the file of a running bot are refused for it, and a deploy trades at once just the same.
+    for (const symbol of new Set(b.cfg.offers.map((w) => w.symbol))) {
+      const met = crossedPrices(b.cfg.offers, [symbol]);
+      if (!met) continue;
+      ok = false;
+      lines.push(`  cannot be used: its bid for ${symbol} at ${met.bid} stands at or above its own sell at ${met.sell}, so anybody could buy from the bot and sell back to it at a profit, again and again`);
+    }
+    // What a call may set (POST /bots/<name>/prices), and where that would let whoever makes the calls sell low and buy high.
+    const open = b.cfg.offers.filter((w) => w.priceRange);
+    if (open.length > 0) lines.push(`  a call may change the prices with a range while the bot runs (POST /bots/${b.name}/prices); a deploy that changes any price here puts this file's prices back, all of them`);
+    for (const symbol of new Set(open.map((w) => w.symbol))) {
+      const of = (side: 'sell' | 'buy') => open.filter((w) => w.symbol === symbol && w.side === side).map((w) => w.priceRange!);
+      const pair = of('sell').flatMap((s) => of('buy').map((d) => [s.min, d.max] as const)).find(([min, max]) => usdcToRaw(max) >= usdcToRaw(min));
+      if (pair) lines.push(`    ${symbol}: calls may bid up to ${pair[1]} and sell from ${pair[0]} ${usdc}: whoever got hold of the control token could have the bot sell low, then buy back high, again and again. Ranges that do not overlap rule that out`);
+    }
+    // The bot's other side at a price no call sets, up to its limit, so a range that keeps clear of that never meets it.
+    // What an entry that follows the reference price stands at the bot does not know, and a call is not compared with it
+    // (prices.ts). One that tracks SOUL's price is not listed while it would meet a fixed one (pricesNow), but the next
+    // call brings it back: sold low, then bought back high. An order of the bot's own (take) buys or sells back the same.
+    const drain = 'whoever got hold of the control token could have the bot sell low, then buy back high, again and again';
+    const others = [
+      ...b.cfg.offers.flatMap((o) => {
+        const own = o.side === 'sell' ? 'sell' : 'bid', to = o.side === 'sell' ? 'down to' : 'up to';
+        if (o.follow) return [{ ...o, limit: o.follow.limitPrice, is: `own ${own} that follows the reference price may go ${to}`, so: 'a call is not compared with it, so the bot could buy at more than it sells for' }];
+        return o.track ? [{ ...o, limit: o.track.limitPrice, is: `own ${own} that tracks SOUL's price may go ${to}`, so: `the two are never listed where they would meet, but with one call after the other ${drain}` }] : [];
+      }),
+      ...b.cfg.take.map((t) => ({ ...t, is: `own order ${t.side}s at ${t.side === 'buy' ? 'up to' : 'no less than'}`, so: drain }))
+    ];
+    for (const w of open) {
+      const bid = w.side === 'buy', reach = bid ? w.priceRange!.max : w.priceRange!.min;
+      for (const o of others) {
+        if (o.symbol !== w.symbol || o.side === w.side) continue;
+        if (bid ? usdcToRaw(reach) < usdcToRaw(o.limit) : usdcToRaw(reach) > usdcToRaw(o.limit)) continue;
+        lines.push(`    ${w.symbol}: calls may ${bid ? 'bid up to' : 'sell from'} ${reach} ${usdc}, and the bot's ${o.is} ${o.limit}: ${o.so}. A range that stays ${bid ? 'under' : 'over'} ${o.limit} rules that out`);
       }
     }
     for (const t of b.cfg.take) lines.push(`  every ${t.everyS} s: ${t.side} up to ${t.amount} ${t.symbol} at ${t.side === 'buy' ? 'most' : 'least'} ${t.limit} ${usdc}`);

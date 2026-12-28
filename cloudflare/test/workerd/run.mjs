@@ -8,14 +8,19 @@
  *      nothing of a cut (the watchdog, 3 s, is shorter than a session here:
  *      the session moves it on every second); the order that was held goes
  *      out once that take is settled, so holding it stalled nothing;
- *   3. a reset of the object in the middle of a session (an eviction, a
+ *   3. a call for a new price in the middle of a session: the runner, which
+ *      sleeps in the alarm, is woken by it and reprices the offer in place
+ *      right away; status says where the price comes from; a price outside
+ *      the range of the config is refused;
+ *   4. a reset of the object in the middle of a session (an eviction, a
  *      deploy): within seconds (the watchdog) a new instance runs the next
  *      session, says that the one before it was cut off, takes the store's
- *      lock over (and logs it), and lists nothing twice (the offer is in the
- *      store);
- *   4. a stop: the offer cancelled, the bot stopped, no session after it;
- *   5. a start, then a halt: stopped at once, its new offer left listed;
- *   6. a second bot, whose offer tracks SOUL's price on KuCoin and Gate: its
+ *      lock over (and logs it), still has the price the call gave, and lists
+ *      and reprices nothing twice (the offer is in the store);
+ *   5. a stop: the offer cancelled, the bot stopped, no session after it;
+ *   6. a start, then a halt: its new offer listed at the price the call
+ *      gave; stopped at once, that offer left listed;
+ *   7. a second bot, whose offer tracks SOUL's price on KuCoin and Gate: its
  *      first session reads both through the fleet's one feed (the test
  *      Worker's fetch answers them, and nothing else, and logs each read it
  *      answers) and lists the offer at their average +4%; status shows each
@@ -49,18 +54,18 @@ dev.stdout.on('data', (d) => { out += d; });
 dev.stderr.on('data', (d) => { out += d; });
 
 // A call that gets no answer in 15 s fails: an object that lets nothing else run must fail this test, not hang it.
-const call = async (method, path) => {
-  const r = await fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
+const call = async (method, path, body) => {
+  const r = await fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}` }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15_000) });
   return { status: r.status, body: await r.json() };
 };
 const bot = async (name = 'fake') => (await call('GET', '/status')).body.bots.find((b) => b.name === name);
 const lines = async (name = 'fake') => (await call('GET', `/bots/${name}/logs?n=400`)).body.lines ?? [];
 const count = async (re, name = 'fake') => (await lines(name)).filter((l) => re.test(l)).length;
-async function until(what, cond, ms = 20_000, name = 'fake') {
+async function until(what, cond, ms = 20_000, name = 'fake', every = 300) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
     try { if (await cond()) return; } catch { /* the object may be resetting */ }
-    await sleep(300);
+    await sleep(every);
   }
   throw new Error(`${what} did not happen within ${ms / 1000} s.\nLast lines:\n${(await lines(name).catch(() => [])).slice(-15).join('\n')}`);
 }
@@ -93,8 +98,27 @@ try {
   await until('the order, once the take is settled', async () => (await count(/fake order #1/)) === 1, 20_000);
   step('2. the next session followed on its own; nothing listed twice, no cut reported, and the held order went out');
 
-  // 3. A reset in the middle of a session: a second after one has started (a session lasts 6 s here), so that the
-  // reset finds the store's lock held, whatever the moment step 2 ended at.
+  // 3. A call for a new price, a second into a session: the runner's loop sleeps for 5 s then, in the alarm; the call is
+  // another request, and has to wake it. Without that the change would wait for the rest of those 5 s.
+  const runsThen = await count(/fake run #/);
+  await until('a session that has just started', async () => (await count(/fake run #/)) > runsThen, 15_000);
+  await sleep(1_000);
+  assert.equal((await call('POST', '/bots/fake/prices', { offers: { TAZ: '1.25' } })).status, 409, 'outside its range');
+  const priced = await call('POST', '/bots/fake/prices', { offers: { TAZ: '1.12' } });
+  const calledAt = Date.now();
+  assert.equal(priced.status, 200, JSON.stringify(priced.body));
+  assert.match(priced.body.note, /^Its session has them now/);
+  await until('the offer repriced', async () => (await count(/Offer #1 repriced from 1\.08 to 1\.12 mUSDC\./)) === 1, 10_000, 'fake', 100);
+  const pricedMs = Date.now() - calledAt;
+  assert.ok(pricedMs < 3_000, `repriced only ${pricedMs} ms after the call: the running session was not woken`);
+  const priceOf = async () => (await bot()).prices.entries.map((e) => [e.entry, e.price, e.from, e.botsJson]);
+  assert.deepEqual(await priceOf(), [['sell TAZ', '1.12', 'call', '1.08']]);
+  assert.equal(await count(/fake reprice/), 1);
+  assert.equal(await count(/Listed offer|cancelled/), 1, 'the same offer');
+  step(`3. a call gave the offer a new price: the session that ran set it in place ${pricedMs} ms later; one outside the range was refused`);
+
+  // 4. A reset in the middle of a session: a second after one has started (a session lasts 6 s here), so that the
+  // reset finds the store's lock held, whatever the moment step 3 ended at.
   const runsBefore = await count(/fake run #/);
   await until('a session that has just started', async () => (await count(/fake run #/)) > runsBefore, 15_000);
   assert.equal((await bot()).sessionRunning, true);
@@ -107,9 +131,11 @@ try {
   assert.equal(await count(/The object was cut off in the middle of a session/), 1, 'its lines say what happened');
   assert.equal(await count(/Listed offer/), 0, 'the new instance lists nothing: the offer is still in the store');
   await until('its status', async () => JSON.stringify((await bot()).openOffers) === '[1]');
-  step(`3. after a reset mid-session, a new instance ran the next session ${(backMs / 1000).toFixed(1)} s later (the watchdog: 3 s), took the store's lock over and listed nothing twice`);
+  assert.deepEqual(await priceOf(), [['sell TAZ', '1.12', 'call', '1.08']], 'the price of the call is kept with the object');
+  assert.equal(await count(/fake reprice/), 0, 'and it is on the offer already');
+  step(`4. after a reset mid-session, a new instance ran the next session ${(backMs / 1000).toFixed(1)} s later (the watchdog: 3 s), took the store's lock over, kept the price the call gave and listed nothing twice`);
 
-  // 4. A stop.
+  // 5. A stop.
   assert.equal((await call('POST', '/bots/fake/stop')).status, 200);
   await until('stopped', async () => (await bot()).mode === 'stopped', 15_000);
   const stopped = await bot();
@@ -119,20 +145,20 @@ try {
   await sleep(3_000);
   assert.equal(await count(/fake run #/), runs, 'no session after the stop');
   assert.equal((await bot()).sessionRunning, false);
-  step('4. stopped: its offer cancelled, no session after it');
+  step('5. stopped: its offer cancelled, no session after it');
 
-  // 5. A start, then a halt.
+  // 6. A start, then a halt.
   assert.equal((await call('POST', '/bots/fake/start')).status, 200);
-  await until('the new offer', async () => (await count(/Listed offer #2/)) === 1);
+  await until('the new offer', async () => (await count(/Listed offer #2: sell 6 TAZ \(1 to 2 per trade\) at 1\.12 mUSDC\./)) === 1);
   const halted = await call('POST', '/bots/fake/halt');
   assert.equal(halted.status, 200);
   await until('halted', async () => (await bot()).mode === 'stopped' && (await bot()).sessionRunning === false);
   const after = await bot();
   assert.match(after.note, /Halted/);
   assert.ok(after.openOffers.includes(2), 'a halt cancels nothing');
-  step('5. a halt stopped it at once and cancelled nothing');
+  step('6. started again, it listed at the price the call gave; a halt stopped it at once and cancelled nothing');
 
-  // 6. A bot whose offer tracks SOUL's price. KuCoin's mid is 0.00286 and Gate's 0.0029565; their average, 0.00290825,
+  // 7. A bot whose offer tracks SOUL's price. KuCoin's mid is 0.00286 and Gate's 0.0029565; their average, 0.00290825,
   // +4% is 0.0030245800, rounded up to 0.003025 for a sell.
   assert.equal((await call('POST', '/bots/soul/start')).status, 200);
   const listed = /Listed offer #1: sell 200000 SOUL \(1000 to 50000 per trade\) tracking the average of SOUL on kucoin and gate \+4%, never below 0\.0025 mUSDC, at 0\.003025 mUSDC now\./;
@@ -171,7 +197,7 @@ try {
   assert.equal((await call('POST', '/bots/soul/halt')).status, 200);
   await until('the tracked bot halted', async () => (await bot('soul')).mode === 'stopped' && (await bot('soul')).sessionRunning === false, 20_000, 'soul');
   assert.equal((await bot('soul')).pricing.sources[0].nextAt, null, 'a stopped bot names no next read');
-  step(`6. a bot that tracks SOUL's price listed its offer at the average of KuCoin and Gate +4%, read through the fleet's one feed; status showed each source and the entry; its next sessions read neither source again within its minute (${readLater.kucoin} and ${readLater.gate} reads), listed and repriced nothing, and kept the feed; halted`);
+  step(`7. a bot that tracks SOUL's price listed its offer at the average of KuCoin and Gate +4%, read through the fleet's one feed; status showed each source and the entry; its next sessions read neither source again within its minute (${readLater.kucoin} and ${readLater.gate} reads), listed and repriced nothing, and kept the feed; halted`);
   console.log('workerd: all passed');
 } catch (e) {
   console.error(`workerd: FAILED: ${e instanceof Error ? e.message : String(e)}`);
